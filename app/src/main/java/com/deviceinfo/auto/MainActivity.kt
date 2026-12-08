@@ -1,316 +1,691 @@
 package com.deviceinfo.auto
 
-import android.Manifest
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.hardware.display.DisplayManager
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.location.LocationListener
+import android.location.LocationManager
+import android.location.GnssStatus
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkRequest
-import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
-import android.view.LayoutInflater
+import android.view.Display
+import android.view.Menu
+import android.view.MenuItem
 import android.view.View
-import android.view.ViewGroup
-import android.widget.ImageView
-import android.widget.TextView
+import android.view.WindowManager
+import android.widget.ImageButton
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.Toolbar
 import androidx.core.content.ContextCompat
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
-import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+import androidx.core.view.isVisible
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+import androidx.viewpager2.widget.ViewPager2
+import androidx.car.app.connection.CarConnection
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
+import com.google.android.gms.location.LocationCallback
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationResult
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
+import java.util.concurrent.ConcurrentHashMap
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : AppCompatActivity(), DeviceInfoTabFragment.Host {
 
+    private val viewModel: DeviceInfoViewModel by viewModels()
     private val handler = Handler(Looper.getMainLooper())
-    private val items: MutableList<InfoItem> = mutableListOf()
-    private var adapter: InfoAdapter? = null
+    private val tabItems = mutableMapOf<String, MutableList<InfoItem>>()
+    private val tabRowIndexByKey = mutableMapOf<String, Map<String, Int>>()
+    private var tabPagerAdapter: DeviceInfoTabPagerAdapter? = null
+    private var sectionKeys: List<String> = emptyList()
+    private var currentSectionKey: String = DeviceInfoUiShared.Section.BATTERY
     private var swipeRefreshLayout: SwipeRefreshLayout? = null
+    private var scrollToTopContainer: View? = null
+    private var scrollToTopButton: ImageButton? = null
+    private var viewPager: ViewPager2? = null
+    private var sectionNavigationAdapter: SectionRailAdapter? = null
+    private var sectionNavigationIndicator: SectionRailIndicatorDecoration? = null
+    private var pageChangeCallback: ViewPager2.OnPageChangeCallback? = null
+    private val tabRecycledViewPool = RecyclerView.RecycledViewPool().apply {
+        setMaxRecycledViews(0, 24)
+    }
     private var networkCallbackRegistered = false
+    private var displayListenerRegistered = false
+    private var storageReceiverRegistered = false
+    private var thermalListenerRegistered = false
+
+    private var displayListener: DisplayManager.DisplayListener? = null
+    private var thermalStatusListener: PowerManager.OnThermalStatusChangedListener? = null
+
+    private data class LatestSensorEvent(val values: FloatArray, val sensor: Sensor)
+
+    private val latestSensorEvents = ConcurrentHashMap<String, LatestSensorEvent>()
+    private val sensorStreamListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            val key = SensorRowFormat.rowKeyForSensorType(event.sensor.type) ?: return
+            latestSensorEvents[key] = LatestSensorEvent(event.values.clone(), event.sensor)
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    }
+    private val sensorUiRefreshRunnable = object : Runnable {
+        override fun run() {
+            if (isCurrentTab(DeviceInfoUiShared.Section.SENSORS)) {
+                applySensorRowUpdatesFromLatestEvents()
+            }
+            handler.postDelayed(this, SENSOR_UI_REFRESH_INTERVAL_MS)
+        }
+    }
+    private var locationDataVisible = false
+    private val googleLocationRegistration = AsyncRegistrationGate()
+    private var gnssStatusCallbackRegistered = false
+    private var locationProvidersReceiverRegistered = false
+    private var deviceHeadingUpdatesRegistered = false
+    private var deviceHeadingRefreshScheduled = false
+    private var deviceHeadingReliable = true
+    private var deviceHeadingSource = DeviceHeadingSource.ROTATION_VECTOR
+    private var headingAccelerometerValues: FloatArray? = null
+    private var headingMagneticFieldValues: FloatArray? = null
+    private val deviceHeadingRefreshRunnable = Runnable {
+        deviceHeadingRefreshScheduled = false
+        if (activityResumed && isCurrentTab(DeviceInfoUiShared.Section.LOCATION)) {
+            viewModel.refreshLocation()
+        }
+    }
+    private val deviceHeadingListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            if (!deviceHeadingReliable) return
+            val heading = when (event.sensor.type) {
+                Sensor.TYPE_ROTATION_VECTOR -> DeviceHeadingCalculator.fromRotationVector(
+                    event.values,
+                    currentDisplayRotationSurface(),
+                )
+                Sensor.TYPE_ACCELEROMETER -> {
+                    headingAccelerometerValues = event.values.clone()
+                    fallbackDeviceHeading()
+                }
+                Sensor.TYPE_MAGNETIC_FIELD -> {
+                    headingMagneticFieldValues = event.values.clone()
+                    fallbackDeviceHeading()
+                }
+                else -> null
+            } ?: return
+            DeviceHeadingStore.update(heading, deviceHeadingSource)
+            scheduleDeviceHeadingRefresh()
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
+            if (sensor == null) return
+            if (sensor.type != Sensor.TYPE_ROTATION_VECTOR &&
+                sensor.type != Sensor.TYPE_MAGNETIC_FIELD
+            ) {
+                return
+            }
+            val reliable = accuracy != SensorManager.SENSOR_STATUS_UNRELIABLE
+            DeviceHeadingStore.updateAccuracy(accuracy)
+            if (reliable == deviceHeadingReliable) return
+            deviceHeadingReliable = reliable
+            if (!reliable) DeviceHeadingStore.clear()
+            scheduleDeviceHeadingRefresh()
+        }
+    }
+    private val registeredLocationProviders = mutableSetOf<String>()
+    private val gnssStatusCallback = object : GnssStatus.Callback() {
+        override fun onFirstFix(ttffMillis: Int) {
+            if (!locationDataVisible) return
+            GnssInfoStore.updateTimeToFirstFix(ttffMillis)
+            viewModel.refreshLocation()
+        }
+
+        override fun onSatelliteStatusChanged(status: GnssStatus) {
+            if (!locationDataVisible) return
+            GnssInfoStore.updateStatus(status)
+            scheduleDeviceHeadingRefresh()
+        }
+    }
+    private val locationStreamListener = LocationListener { location ->
+        if (!locationDataVisible) return@LocationListener
+        LocationInfoStore.updateFromLocation(location)
+        if (activityResumed && isCurrentTab(DeviceInfoUiShared.Section.LOCATION)) {
+            viewModel.refreshLocation()
+        }
+    }
+    private val googleLocationCallback = object : LocationCallback() {
+        override fun onLocationResult(result: LocationResult) {
+            if (!locationDataVisible ||
+                googleLocationRegistration.state != AsyncRegistrationGate.State.ACTIVE
+            ) return
+            result.lastLocation?.let(GooglePlayServicesLocationStore::update)
+            if (activityResumed && isCurrentTab(DeviceInfoUiShared.Section.LOCATION)) {
+                viewModel.refreshLocation()
+            }
+        }
+    }
+    private val locationProvidersReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            reconcileLocationListening()
+        }
+    }
+
+    private var configSnapshotAtPause: AppConfigSnapshot? = null
+    private var listSimDetailRowsVisible: Boolean = false
+    private var listExternalVolumeRowKeys: List<String> = emptyList()
+    private var listNetworkSchemaSignature: Pair<Boolean, Boolean> = false to false
+    private var listConnectionSchemaSignature: String = ""
+    private var listWirelessSchemaSignature: String = ""
+    private var listBatterySchemaSignature: String = ""
+    private var listVehicleSchemaKey: Pair<Boolean, VehiclePowertrain> = false to VehiclePowertrain.UNKNOWN
+    private var appliedUnitMode: AppPreferences.UnitMode? = null
+    private val unitRefreshedSections = mutableSetOf<String>()
+    private var restoredPagerIndex: Int? = null
+    private var activityResumed = false
+    private var batteryReceiverRegistered = false
+    private var resumeLiveRefreshPending = false
+
+    private val settingsLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) {
+        applyUnitModeIfChanged()
+    }
 
     private lateinit var sensitivePermissionLauncher: ActivityResultLauncher<Array<String>>
+    private var sensitivePermissionPromptedThisInstance = false
+    private var lastKnownDeniedPermissions: Set<String> = emptySet()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         sensitivePermissionLauncher = registerForActivityResult(
             ActivityResultContracts.RequestMultiplePermissions()
-        ) {
-            val info = DeviceInfoProvider.get(this)
-            adapter = null
-            showDeviceInfoList(info)
-        }
-        super.onCreate(savedInstanceState)
-        window.navigationBarColor = Color.TRANSPARENT
-        window.statusBarColor = Color.TRANSPARENT
-        window.decorView.systemUiVisibility =
-            View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-
-        val controller = WindowInsetsControllerCompat(window, window.decorView)
-        val isNightMode = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-            Configuration.UI_MODE_NIGHT_YES
-        controller.isAppearanceLightStatusBars = !isNightMode
-        controller.isAppearanceLightNavigationBars = !isNightMode
-
-        setContentView(R.layout.activity_main)
-        swipeRefreshLayout = findViewById(R.id.swipe_refresh)
-        swipeRefreshLayout?.apply {
-            setColorSchemeColors(obtainStyledColor(androidx.appcompat.R.attr.colorAccent))
-            setProgressBackgroundColorSchemeColor(obtainStyledColor(android.R.attr.colorBackground))
-
-            setOnRefreshListener {
-                val info = DeviceInfoProvider.get(this@MainActivity)
-                adapter = null
-                showDeviceInfoList(info)
-                isRefreshing = false
+        ) { grants ->
+            if (grants.values.any { it }) {
+                syncLocationTabUpdates()
+                viewModel.loadFull()
             }
         }
-        applyStatusBarInset()
-        showDeviceInfoList()
-        requestMissingSensitivePermissionsIfNeeded()
+        super.onCreate(savedInstanceState)
+        savedInstanceState?.getString(STATE_SECTION_KEY)?.let { currentSectionKey = it }
+        restoredPagerIndex = savedInstanceState?.getInt(STATE_PAGER_INDEX, -1)?.takeIf { it >= 0 }
+        applyTransparentSystemBars()
+        setContentView(R.layout.activity_main)
+        val toolbar = findViewById<Toolbar>(R.id.toolbar)
+        setSupportActionBar(toolbar)
+        supportActionBar?.setTitle(R.string.app_name)
+        swipeRefreshLayout = findViewById(R.id.swipe_refresh)
+        viewPager = findViewById(R.id.pager)
+        scrollToTopContainer = findViewById(R.id.scroll_to_top)
+        scrollToTopButton = findViewById(R.id.scroll_to_top_button)
+        scrollToTopButton?.setOnClickListener {
+            currentTabList()?.smoothScrollToPosition(0)
+        }
+        swipeRefreshLayout?.apply {
+            setColorSchemeColors(obtainStyledColor(androidx.appcompat.R.attr.colorPrimary))
+            setProgressBackgroundColorSchemeColor(obtainStyledColor(com.google.android.material.R.attr.colorSurface))
+            setOnChildScrollUpCallback { _, _ ->
+                currentTabList()?.canScrollVertically(-1) == true
+            }
+            setOnRefreshListener {
+                applyCurrentTabPullRefresh()
+            }
+        }
+        applySystemBarInsets()
+        lastKnownDeniedPermissions = SensitivePermissions.denied(this).toSet()
+        viewModel.uiEvent.observe(this) { event ->
+            if (event == null) return@observe
+            when (event) {
+                is DeviceInfoUiEvent.FullList -> bindFullList(locationSafeInfo(event.info))
+                is DeviceInfoUiEvent.Refresh -> {
+                    val info = locationSafeInfo(event.info)
+                    when {
+                        event.flags.updateDisplayUnits && event.targetSectionKey != null ->
+                            applyDisplayUnitsRefresh(info, event.targetSectionKey)
+                        event.targetSectionKey != null ->
+                            applySectionReload(info, event.targetSectionKey)
+                        else -> applyRefresh(info, event.flags)
+                    }
+                    if (swipeRefreshLayout?.isRefreshing == true) {
+                        swipeRefreshLayout?.isRefreshing = false
+                    }
+                }
+            }
+            viewModel.consumeEvent()
+        }
+        viewModel.invalidateHardwareAndLoadFull()
+        registerCarConnectionObserver()
+        registerVehicleStoreListener()
+    }
+
+    private fun locationSafeInfo(info: DeviceInfo): DeviceInfo =
+        if (locationDataVisible) info else DeviceInfoProvider.run { info.withoutLocationData() }
+
+    private fun registerCarConnectionObserver() {
+        val connection = CarConnection(this)
+        connection.type.observe(this) { type ->
+            VehicleConnectionState.update(type)
+            if (tabPagerAdapter == null || !isCurrentTab(DeviceInfoUiShared.Section.VEHICLE)) return@observe
+            scheduleVehicleRefresh()
+        }
+        connection.type.value?.let { VehicleConnectionState.update(it) }
+    }
+
+    private val vehicleRefreshRunnable = Runnable {
+        if (!isDestroyed && tabPagerAdapter != null &&
+            isCurrentTab(DeviceInfoUiShared.Section.VEHICLE)
+        ) {
+            viewModel.refreshVehicle()
+        }
+    }
+
+    private fun scheduleVehicleRefresh() {
+        handler.removeCallbacks(vehicleRefreshRunnable)
+        handler.post(vehicleRefreshRunnable)
+    }
+
+    private val vehicleStoreListener = Runnable {
+        if (isDestroyed || tabPagerAdapter == null ||
+            !isCurrentTab(DeviceInfoUiShared.Section.VEHICLE)
+        ) return@Runnable
+        scheduleVehicleRefresh()
+    }
+
+    private fun registerVehicleStoreListener() {
+        VehicleInfoStore.addListener(::scheduleVehicleStoreRefresh)
+    }
+
+    private fun unregisterVehicleStoreListener() {
+        VehicleInfoStore.removeListener(::scheduleVehicleStoreRefresh)
+        handler.removeCallbacks(vehicleStoreListener)
+    }
+
+    private fun scheduleVehicleStoreRefresh() {
+        handler.removeCallbacks(vehicleStoreListener)
+        handler.post(vehicleStoreListener)
+    }
+
+    override fun onTabListReady(sectionKey: String, list: RecyclerView) {
+        tabItems[sectionKey]?.let { items ->
+            getTabFragment(sectionKey)?.bindItems(items)
+        }
+        list.removeOnScrollListener(scrollToTopScrollListener)
+        list.addOnScrollListener(scrollToTopScrollListener)
+        if (sectionKey == currentSectionKey) {
+            updateScrollToTopVisibility(list)
+        }
+    }
+
+    override fun tabRecycledViewPool(): RecyclerView.RecycledViewPool = tabRecycledViewPool
+
+    override fun onCreateOptionsMenu(menu: Menu): Boolean {
+        menuInflater.inflate(R.menu.main_menu, menu)
+        return true
+    }
+
+    override fun onOptionsItemSelected(item: MenuItem): Boolean = when (item.itemId) {
+        R.id.menu_settings -> {
+            settingsLauncher.launch(Intent(this, SettingsActivity::class.java))
+            true
+        }
+        R.id.menu_app_info -> {
+            startActivity(Intent(this, AppInfoActivity::class.java))
+            true
+        }
+        else -> super.onOptionsItemSelected(item)
     }
 
     private fun requestMissingSensitivePermissionsIfNeeded() {
-        val need = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH)
-            ) {
-                add(Manifest.permission.BLUETOOTH_CONNECT)
-            }
-            if (packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)) {
-                add(Manifest.permission.READ_PHONE_STATE)
-            }
-        }
-        val denied = need.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
+        val denied = SensitivePermissions.activityRequestDenied(this)
         if (denied.isEmpty()) return
-        if (launchedSensitivePermissionRequestThisProcess) return
-        launchedSensitivePermissionRequestThisProcess = true
+        if (sensitivePermissionPromptedThisInstance) return
+        sensitivePermissionPromptedThisInstance = true
         sensitivePermissionLauncher.launch(denied.toTypedArray())
     }
 
-    private fun applyStatusBarInset() {
-        val root = findViewById<View>(R.id.root)
-        val initialPaddingTop = root.paddingTop
-        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
-            val sysBars = insets.getInsets(
-                WindowInsetsCompat.Type.statusBars() or
-                    WindowInsetsCompat.Type.displayCutout()
-            )
-            v.setPadding(
-                v.paddingLeft,
-                initialPaddingTop + sysBars.top,
-                v.paddingRight,
-                v.paddingBottom
-            )
-            insets
-        }
+    private val resumeAfterVisibleRunnable = Runnable {
+        if (isDestroyed) return@Runnable
+        resumeVisibleUpdates()
+    }
+
+    private fun applySystemBarInsets() {
+        findViewById<View>(R.id.root).applySystemBarInsets()
     }
 
     override fun onResume() {
         super.onResume()
-        if (adapter != null) {
-            val info = DeviceInfoProvider.get(this)
-            updateDynamic(
-                info,
-                updateBattery = true,
-                updateMemory = true,
-                updateProcessor = true,
-                updateNetwork = true
-            )
+        activityResumed = true
+        val snap = configSnapshotAtPause
+        configSnapshotAtPause = null
+        if (snap != null) {
+            val prefs = AppPreferences(this)
+            val nightNow = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+            val systemNightChanged = snap.themeMode == AppPreferences.ThemeMode.SYSTEM &&
+                snap.nightModeFlags != nightNow
+            if (snap.languageTag != prefs.getLanguageTag() ||
+                snap.themeMode != prefs.getThemeMode() ||
+                systemNightChanged
+            ) {
+                recreate()
+                return
+            }
+        }
+        applyUnitModeIfChanged()
+        val decor = window.decorView
+        decor.removeCallbacks(resumeAfterVisibleRunnable)
+        decor.post(resumeAfterVisibleRunnable)
+    }
+
+    private fun applyUnitModeIfChanged() {
+        if (tabPagerAdapter == null) return
+        val mode = AppPreferences(this).getUnitMode()
+        if (appliedUnitMode != null && appliedUnitMode != mode) {
+            unitRefreshedSections.clear()
+        }
+        appliedUnitMode = mode
+        ensureSectionUnitsFresh(currentSectionKey)
+    }
+
+    private fun ensureSectionUnitsFresh(sectionKey: String) {
+        if (tabPagerAdapter == null || !SectionRefreshPolicy.usesDisplayUnits(sectionKey)) return
+        if (sectionKey in unitRefreshedSections) return
+        viewModel.refreshDisplayUnits(sectionKey)
+    }
+
+    private fun markAllUnitSectionsFresh(keys: List<String>) {
+        appliedUnitMode = AppPreferences(this).getUnitMode()
+        unitRefreshedSections.clear()
+        keys.filterTo(unitRefreshedSections, SectionRefreshPolicy::usesDisplayUnits)
+    }
+
+    private fun resumeVisibleUpdates() {
+        val deniedNow = SensitivePermissions.denied(this).toSet()
+        val permissionsChanged = deniedNow != lastKnownDeniedPermissions
+        lastKnownDeniedPermissions = deniedNow
+
+        window.decorView.post { requestMissingSensitivePermissionsIfNeeded() }
+
+        if (tabPagerAdapter != null) {
+            resumeLiveRefreshPending = false
+            if (permissionsChanged) {
+                viewModel.loadFull()
+            } else {
+                viewModel.refreshOnResume(currentSectionKey)
+                if (isCurrentTab(DeviceInfoUiShared.Section.VEHICLE)) {
+                    scheduleVehicleRefresh()
+                }
+            }
+        } else {
+            resumeLiveRefreshPending = !permissionsChanged
         }
         registerBatteryReceiver()
+        registerBluetoothReceiver()
         registerNetworkCallback()
-        handler.post(memoryRefreshRunnable)
+        registerDisplayListener()
+        registerStorageReceiver()
+        registerThermalListener()
+        syncSensorTabUpdates()
+        syncLocationTabUpdates()
+        startLivePollLoops()
+    }
+
+    private fun applyBatteryPollUpdate() {
+        if (tabPagerAdapter == null || !isCurrentTab(DeviceInfoUiShared.Section.BATTERY)) return
+        viewModel.refreshBatteryPoll()
+    }
+
+    private fun startLivePollLoops() {
+        handler.removeCallbacks(phoneLivePollRunnable)
+        handler.removeCallbacks(batteryLivePollRunnable)
+        handler.postDelayed(phoneLivePollRunnable, DeviceInfoUiShared.PHONE_LIVE_POLL_INTERVAL_MS)
+        handler.postDelayed(batteryLivePollRunnable, DeviceInfoUiShared.PHONE_BATTERY_POLL_INTERVAL_MS)
+    }
+
+    private fun flushPendingResumeLiveRefresh() {
+        if (!activityResumed || !resumeLiveRefreshPending || tabPagerAdapter == null) return
+        resumeLiveRefreshPending = false
+        viewModel.refreshOnResume(currentSectionKey)
+        if (isCurrentTab(DeviceInfoUiShared.Section.VEHICLE)) {
+            scheduleVehicleRefresh()
+        }
+    }
+
+    private fun isCurrentTab(sectionKey: String): Boolean = sectionKey == currentSectionKey
+
+    /** Refresh live data for the tab the user is viewing. */
+    private fun refreshVisibleTabLive() {
+        if (tabPagerAdapter == null) return
+        viewModel.refreshTab(currentSectionKey)
     }
 
     override fun onPause() {
-        handler.removeCallbacks(memoryRefreshRunnable)
-        unregisterReceiver(batteryReceiver)
+        activityResumed = false
+        resumeLiveRefreshPending = false
+        window.decorView.removeCallbacks(resumeAfterVisibleRunnable)
+        handler.removeCallbacks(phoneLivePollRunnable)
+        handler.removeCallbacks(batteryLivePollRunnable)
+        stopSensorUiRefresh()
+        unregisterStreamSensors()
+        unregisterLocationProvidersReceiver()
+        unregisterLocationUpdates()
+        unregisterDeviceHeadingUpdates()
+        unregisterBatteryReceiver()
+        runCatching { unregisterReceiver(bluetoothReceiver) }
+        runCatching { unregisterReceiver(storageReceiver) }
+        storageReceiverRegistered = false
+        unregisterDisplayListener()
+        unregisterThermalListener()
         unregisterNetworkCallback()
+        AppPreferences(this).let {
+            configSnapshotAtPause = AppConfigSnapshot(
+                languageTag = it.getLanguageTag(),
+                themeMode = it.getThemeMode(),
+                nightModeFlags = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK,
+            )
+        }
         super.onPause()
     }
 
-    private fun showDeviceInfoList() {
-        val info = DeviceInfoProvider.get(this)
-        showDeviceInfoList(info)
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(STATE_SECTION_KEY, currentSectionKey)
+        viewPager?.currentItem?.let { outState.putInt(STATE_PAGER_INDEX, it) }
     }
 
-    private fun showDeviceInfoList(info: DeviceInfo) {
+    override fun onDestroy() {
+        handler.removeCallbacks(vehicleRefreshRunnable)
+        unregisterVehicleStoreListener()
+        super.onDestroy()
+    }
 
-        if (adapter == null) {
-            // Build static + initial dynamic content once
-            items.clear()
+    private fun bindFullList(info: DeviceInfo) {
+        val schema = DeviceInfoSchema.phoneSchema(info)
+        val keys = schema.map { it.first }
+        val needsTabSetup = tabPagerAdapter == null || keys != sectionKeys
+        if (needsTabSetup) {
+            unregisterStreamSensors()
+            latestSensorEvents.clear()
+            setupTabs(keys)
+        }
+        listSimDetailRowsVisible = info.simDetailRowsVisible
+        listExternalVolumeRowKeys = info.externalStorageVolumes.map { it.rowKey }
+        listNetworkSchemaSignature = info.wifiNetworkRowsVisible to info.simDetailRowsVisible
+        listConnectionSchemaSignature = DeviceInfoSchema.connectionSchemaSignature(info)
+        listWirelessSchemaSignature = DeviceInfoSchema.wirelessSchemaSignature(info)
+        listBatterySchemaSignature = batterySchemaSignature(info)
+        listVehicleSchemaKey = info.vehicleTab.dataRowsVisible to info.vehicleTab.powertrain
+        for (sectionKey in keys) {
+            rebuildSection(sectionKey, info)
+        }
+        if (needsTabSetup) {
+            markAllUnitSectionsFresh(keys)
+            syncSensorTabUpdates()
+            syncLocationTabUpdates()
+        }
+        currentTabList()?.let { updateScrollToTopVisibility(it) }
+        flushPendingResumeLiveRefresh()
+    }
 
-            fun rowForKey(key: String): InfoItem.Row = when (key) {
-                DeviceInfoUiShared.Row.LEVEL ->
-                    InfoItem.Row(key, DeviceInfoUiShared.levelText(info), DeviceInfoUiShared.levelIconRes(info.batteryLevel, info.isPowerSaveMode))
-                DeviceInfoUiShared.Row.PLUGGED ->
-                    InfoItem.Row(key, info.plugged, DeviceInfoUiShared.pluggedIconRes(info.plugged))
-                DeviceInfoUiShared.Row.HEALTH ->
-                    InfoItem.Row(key, info.health, DeviceInfoUiShared.healthIconRes(info.health))
-                DeviceInfoUiShared.Row.TECHNOLOGY ->
-                    InfoItem.Row(key, info.technology, R.drawable.ic_row_battery_full)
-                DeviceInfoUiShared.Row.TEMPERATURE ->
-                    InfoItem.Row(key, String.format("%.1f °C", info.batteryTemperatureCelsius), DeviceInfoUiShared.temperatureIconRes(info.batteryTemperatureCelsius))
-                DeviceInfoUiShared.Row.VOLTAGE ->
-                    InfoItem.Row(key, String.format("%.2f V", info.batteryVoltageV), R.drawable.ic_row_voltage)
-                DeviceInfoUiShared.Row.CURRENT ->
-                    InfoItem.Row(key, DeviceInfoUiShared.currentText(info.currentNowMicroA), R.drawable.ic_row_current)
-                DeviceInfoUiShared.Row.CHARGE_COUNTER ->
-                    InfoItem.Row(key, DeviceInfoUiShared.chargeCounterText(info.chargeCounterMicroAh), R.drawable.ic_row_charge_counter)
-                DeviceInfoUiShared.Row.CYCLE_COUNT ->
-                    InfoItem.Row(key, DeviceInfoUiShared.cycleCountText(info.cycleCount), R.drawable.ic_row_cycle_count)
-                DeviceInfoUiShared.Row.RESOLUTION ->
-                    InfoItem.Row(key, info.displayResolution, R.drawable.ic_row_model)
-                DeviceInfoUiShared.Row.DENSITY ->
-                    InfoItem.Row(key, if (info.screenDensityDpi > 0) "${info.screenDensityDpi} dpi" else "—", R.drawable.ic_row_density)
-                DeviceInfoUiShared.Row.REFRESH_RATE ->
-                    InfoItem.Row(key, String.format("%.0f Hz", info.displayRefreshRateHz), R.drawable.ic_row_refresh_rate)
-                DeviceInfoUiShared.Row.STORAGE ->
-                    InfoItem.Row(key, info.storageSummary, R.drawable.ic_row_storage)
-                DeviceInfoUiShared.Row.RAM ->
-                    InfoItem.Row(key, info.ramSummary, R.drawable.ic_row_memory)
-                DeviceInfoUiShared.Row.CONNECTION ->
-                    InfoItem.Row(key, info.connectionType, DeviceInfoUiShared.connectionIconRes(info.connectionType))
-                DeviceInfoUiShared.Row.CELLULAR ->
-                    InfoItem.Row(key, info.cellularType, R.drawable.ic_row_cell_tower)
-                DeviceInfoUiShared.Row.CARRIER ->
-                    InfoItem.Row(key, info.simCarrier, R.drawable.ic_row_sim_card)
-                DeviceInfoUiShared.Row.SIM_STATE ->
-                    InfoItem.Row(key, info.simState, R.drawable.ic_row_sim_card)
-                DeviceInfoUiShared.Row.SIM_COUNTRY ->
-                    InfoItem.Row(key, info.simCountryIso, R.drawable.ic_row_language)
-                DeviceInfoUiShared.Row.SIM_TYPE ->
-                    InfoItem.Row(key, info.simTypeSummary, R.drawable.ic_row_sim_card)
-                DeviceInfoUiShared.Row.BLUETOOTH ->
-                    InfoItem.Row(key, info.bluetoothOn?.let { if (it) "On" else "Off" } ?: "—", R.drawable.ic_row_bluetooth)
-                DeviceInfoUiShared.Row.VPN ->
-                    InfoItem.Row(key, if (info.isVpn) "Yes" else "No", R.drawable.ic_row_vpn)
-                DeviceInfoUiShared.Row.METERED ->
-                    InfoItem.Row(key, if (info.isMeteredConnection) "Yes" else "No", R.drawable.ic_row_data_usage)
-                DeviceInfoUiShared.Row.ROAMING ->
-                    InfoItem.Row(key, if (info.isRoaming) "Yes" else "No", R.drawable.ic_row_roaming)
-                DeviceInfoUiShared.Row.BANDWIDTH ->
-                    InfoItem.Row(
-                        key,
-                        "${DeviceInfoUiShared.formatBandwidthKbps(info.downstreamKbps)} / ${DeviceInfoUiShared.formatBandwidthKbps(info.upstreamKbps)}",
-                        R.drawable.ic_row_speed
-                    )
-                DeviceInfoUiShared.Row.DEVICE_NAME ->
-                    InfoItem.Row(key, info.deviceName, R.drawable.ic_row_model)
-                DeviceInfoUiShared.Row.MODEL ->
-                    InfoItem.Row(key, info.model, R.drawable.ic_row_model)
-                DeviceInfoUiShared.Row.MANUFACTURER ->
-                    InfoItem.Row(key, info.manufacturer, R.drawable.ic_row_manufacturer)
-                DeviceInfoUiShared.Row.CODENAME ->
-                    InfoItem.Row(key, info.deviceCodename, R.drawable.ic_row_codename)
-                DeviceInfoUiShared.Row.SYSTEM ->
-                    InfoItem.Row(key, info.androidVersion, R.drawable.ic_row_android)
-                DeviceInfoUiShared.Row.SECURITY_PATCH ->
-                    InfoItem.Row(key, info.securityPatch, R.drawable.ic_row_shield)
-                DeviceInfoUiShared.Row.BOOTLOADER ->
-                    InfoItem.Row(key, info.bootloader, R.drawable.ic_row_bootloader)
-                DeviceInfoUiShared.Row.KERNEL ->
-                    InfoItem.Row(key, info.kernelVersion, R.drawable.ic_row_terminal)
-                DeviceInfoUiShared.Row.BUILD ->
-                    InfoItem.Row(key, info.buildId, R.drawable.ic_row_build)
-                DeviceInfoUiShared.Row.CPU ->
-                    InfoItem.Row(key, info.cpuInfo, R.drawable.ic_row_memory)
-                DeviceInfoUiShared.Row.CPU_FREQ ->
-                    InfoItem.Row(key, info.cpuFreq, R.drawable.ic_row_speed)
-                DeviceInfoUiShared.Row.CPU_CURRENT ->
-                    InfoItem.Row(key, info.cpuCurrentFreq, R.drawable.ic_row_speed)
-                DeviceInfoUiShared.Row.CPU_ABI ->
-                    InfoItem.Row(key, info.cpuAbi, R.drawable.ic_row_architecture)
-                DeviceInfoUiShared.Row.GPU ->
-                    InfoItem.Row(key, info.gpuRenderer, R.drawable.ic_row_memory)
-                DeviceInfoUiShared.Row.OPENGL_ES ->
-                    InfoItem.Row(key, info.gpuGlVersion, R.drawable.ic_row_extension)
-                else -> InfoItem.Row(key, "—", R.drawable.ic_row_unknown)
-            }
-
-            val phoneSchema = listOf(
-                DeviceInfoUiShared.Section.BATTERY to listOf(
-                    DeviceInfoUiShared.Row.LEVEL,
-                    DeviceInfoUiShared.Row.PLUGGED,
-                    DeviceInfoUiShared.Row.HEALTH,
-                    DeviceInfoUiShared.Row.TEMPERATURE,
-                    DeviceInfoUiShared.Row.VOLTAGE,
-                    DeviceInfoUiShared.Row.CURRENT,
-                    DeviceInfoUiShared.Row.CHARGE_COUNTER,
-                    DeviceInfoUiShared.Row.CYCLE_COUNT,
-                    DeviceInfoUiShared.Row.TECHNOLOGY
-                ),
-                DeviceInfoUiShared.Section.DISPLAY to listOf(
-                    DeviceInfoUiShared.Row.RESOLUTION,
-                    DeviceInfoUiShared.Row.DENSITY,
-                    DeviceInfoUiShared.Row.REFRESH_RATE
-                ),
-                DeviceInfoUiShared.Section.STORAGE_MEMORY to listOf(
-                    DeviceInfoUiShared.Row.STORAGE,
-                    DeviceInfoUiShared.Row.RAM
-                ),
-                DeviceInfoUiShared.Section.NETWORK to listOf(
-                    DeviceInfoUiShared.Row.CONNECTION,
-                    DeviceInfoUiShared.Row.CELLULAR,
-                    DeviceInfoUiShared.Row.CARRIER,
-                    DeviceInfoUiShared.Row.SIM_STATE,
-                    DeviceInfoUiShared.Row.SIM_COUNTRY,
-                    DeviceInfoUiShared.Row.SIM_TYPE,
-                    DeviceInfoUiShared.Row.BLUETOOTH,
-                    DeviceInfoUiShared.Row.VPN,
-                    DeviceInfoUiShared.Row.METERED,
-                    DeviceInfoUiShared.Row.ROAMING,
-                    DeviceInfoUiShared.Row.BANDWIDTH
-                ),
-                DeviceInfoUiShared.Section.DEVICE to listOf(
-                    DeviceInfoUiShared.Row.DEVICE_NAME,
-                    DeviceInfoUiShared.Row.MODEL,
-                    DeviceInfoUiShared.Row.MANUFACTURER,
-                    DeviceInfoUiShared.Row.CODENAME,
-                    DeviceInfoUiShared.Row.SYSTEM,
-                    DeviceInfoUiShared.Row.SECURITY_PATCH,
-                    DeviceInfoUiShared.Row.BOOTLOADER,
-                    DeviceInfoUiShared.Row.KERNEL,
-                    DeviceInfoUiShared.Row.BUILD
-                ),
-                DeviceInfoUiShared.Section.PROCESSOR to listOf(
-                    DeviceInfoUiShared.Row.CPU,
-                    DeviceInfoUiShared.Row.CPU_FREQ,
-                    DeviceInfoUiShared.Row.CPU_CURRENT,
-                    DeviceInfoUiShared.Row.CPU_ABI,
-                    DeviceInfoUiShared.Row.GPU,
-                    DeviceInfoUiShared.Row.OPENGL_ES
-                )
+    private fun setupTabs(keys: List<String>) {
+        val pager = viewPager ?: return
+        val hadAdapter = tabPagerAdapter != null
+        val pagerIndexBeforeSwap = if (hadAdapter) pager.currentItem else null
+        sectionKeys = keys
+        tabPagerAdapter = DeviceInfoTabPagerAdapter(this, keys)
+        val restoreIndex = restoredPagerIndex?.coerceIn(0, keys.lastIndex)
+            ?: pagerIndexBeforeSwap?.coerceIn(0, keys.lastIndex)
+            ?: keys.indexOf(currentSectionKey).takeIf { it >= 0 }
+            ?: 0
+        restoredPagerIndex = null
+        pager.adapter = tabPagerAdapter
+        pager.setCurrentItem(restoreIndex, false)
+        pager.offscreenPageLimit = 1
+        pager.overScrollMode = View.OVER_SCROLL_NEVER
+        (pager.getChildAt(0) as? RecyclerView)?.overScrollMode = View.OVER_SCROLL_NEVER
+        val sectionNavigation = findViewById<RecyclerView>(R.id.section_navigation)
+        if (sectionNavigation.layoutManager !is LinearLayoutManager) {
+            sectionNavigation.layoutManager = LinearLayoutManager(
+                this,
+                RecyclerView.HORIZONTAL,
+                false,
             )
-            for ((sectionTitle, rows) in phoneSchema) {
-                items += InfoItem.Section(sectionTitle)
-                rows.forEach { rowKey -> items += rowForKey(rowKey) }
+        }
+        sectionNavigation.itemAnimator = null
+        sectionNavigationIndicator?.let(sectionNavigation::removeItemDecoration)
+        sectionNavigationIndicator = SectionRailIndicatorDecoration(sectionNavigation)
+            .also(sectionNavigation::addItemDecoration)
+        sectionNavigationAdapter = SectionRailAdapter { position ->
+            pager.setCurrentItem(position, false)
+            sectionNavigationAdapter?.select(position)
+            sectionNavigationIndicator?.settleOn(position)
+            centerSectionNavigationItem(sectionNavigation, position)
+        }.also { adapter ->
+            sectionNavigation.adapter = adapter
+            adapter.submitSections(keys, restoreIndex)
+            sectionNavigationIndicator?.settleOn(restoreIndex)
+            centerSectionNavigationItem(sectionNavigation, restoreIndex)
+        }
+        pageChangeCallback?.let { pager.unregisterOnPageChangeCallback(it) }
+        pageChangeCallback = object : ViewPager2.OnPageChangeCallback() {
+            override fun onPageScrolled(
+                position: Int,
+                positionOffset: Float,
+                positionOffsetPixels: Int,
+            ) {
+                sectionNavigationIndicator?.moveBetween(position, positionOffset)
             }
-            val list = findViewById<RecyclerView>(R.id.list)
-            list.layoutManager = LinearLayoutManager(this)
-            list.itemAnimator = null
-            adapter = InfoAdapter(items)
-            list.adapter = adapter
-        } else {
-            updateDynamic(info, updateBattery = true, updateMemory = true, updateProcessor = true)
+
+            override fun onPageSelected(position: Int) {
+                currentSectionKey = keys.getOrElse(position) { DeviceInfoUiShared.Section.BATTERY }
+                ensureSectionUnitsFresh(currentSectionKey)
+                syncSensorTabUpdates()
+                syncLocationTabUpdates()
+                refreshVisibleTabLive()
+            }
+
+            override fun onPageScrollStateChanged(state: Int) {
+                val refreshing = swipeRefreshLayout?.isRefreshing == true
+                swipeRefreshLayout?.isEnabled =
+                    state == ViewPager2.SCROLL_STATE_IDLE && !refreshing
+                if (state == ViewPager2.SCROLL_STATE_IDLE) {
+                    val settledPosition = pager.currentItem
+                    sectionNavigationAdapter?.select(settledPosition)
+                    sectionNavigationIndicator?.settleOn(settledPosition)
+                    centerSectionNavigationItem(sectionNavigation, settledPosition)
+                    updateSwipeRefreshEnabledForCurrentTab()
+                    currentTabList()?.let { updateScrollToTopVisibility(it) }
+                }
+            }
+        }.also { pager.registerOnPageChangeCallback(it) }
+        currentSectionKey = keys.getOrElse(restoreIndex) { DeviceInfoUiShared.Section.BATTERY }
+        updateSwipeRefreshEnabledForCurrentTab()
+    }
+
+    private fun centerSectionNavigationItem(navigation: RecyclerView, position: Int) {
+        navigation.post {
+            if (position !in 0 until (navigation.adapter?.itemCount ?: 0)) return@post
+            val layoutManager = navigation.layoutManager as? LinearLayoutManager ?: return@post
+            val itemSize = resources.getDimensionPixelSize(R.dimen.tab_navigation_item_size)
+            val availableExtent = if (layoutManager.orientation == RecyclerView.HORIZONTAL) {
+                navigation.width - navigation.paddingLeft - navigation.paddingRight
+            } else {
+                navigation.height - navigation.paddingTop - navigation.paddingBottom
+            }
+            val offset = when (position) {
+                0 -> 0
+                (navigation.adapter?.itemCount ?: 0) - 1 ->
+                    (availableExtent - itemSize).coerceAtLeast(0)
+                else -> ((availableExtent - itemSize) / 2).coerceAtLeast(0)
+            }
+            layoutManager.scrollToPositionWithOffset(position, offset)
         }
     }
+
+    private fun updateSwipeRefreshEnabledForCurrentTab() {
+        val list = currentTabList()
+        swipeRefreshLayout?.isEnabled = list == null || !list.canScrollVertically(-1)
+    }
+
+    private fun rebuildSection(sectionKey: String, info: DeviceInfo) {
+        val items = DeviceInfoPhoneListBuilder.buildSection(
+            context = this,
+            sectionKey = sectionKey,
+            info = info,
+            displayRotation = currentDisplayRotationSurface(),
+            sensorDisplayForRow = ::sensorDisplayForRow,
+            sensorRowValueForUi = ::sensorRowValueForUi,
+            notAvailableText = ::notAvailableText,
+        )
+        publishSectionItems(sectionKey, items)
+    }
+
+    private fun publishSectionItems(sectionKey: String, items: List<InfoItem>) {
+        tabItems[sectionKey] = items.toMutableList()
+        rebuildRowIndex(sectionKey)
+        if (!isCurrentTab(sectionKey)) return
+        getTabFragment(sectionKey)?.bindItems(items)
+    }
+
+    private fun batterySchemaSignature(info: DeviceInfo): String =
+        DeviceInfoSchema.phoneSchema(info)
+            .first { it.first == DeviceInfoUiShared.Section.BATTERY }
+            .second
+            .joinToString(",")
+
+    private fun rebuildRowIndex(sectionKey: String) {
+        tabItems[sectionKey]?.let { items ->
+            tabRowIndexByKey[sectionKey] = buildMap {
+                items.forEachIndexed { index, item ->
+                    if (item is InfoItem.Row) put(item.key, index)
+                }
+            }
+        }
+    }
+
+    private fun getTabFragment(sectionKey: String): DeviceInfoTabFragment? {
+        val index = sectionKeys.indexOf(sectionKey)
+        if (index < 0) return null
+        return supportFragmentManager.findFragmentByTag("f$index") as? DeviceInfoTabFragment
+    }
+
+    private fun currentTabList(): RecyclerView? =
+        getTabFragment(currentSectionKey)?.recyclerView()
 
     private fun obtainStyledColor(attr: Int): Int {
         val typedArray = obtainStyledAttributes(intArrayOf(attr))
@@ -321,250 +696,853 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateDynamic(
+    private fun applyCurrentTabPullRefresh() {
+        if (tabPagerAdapter == null) {
+            swipeRefreshLayout?.isRefreshing = false
+            return
+        }
+        viewModel.refreshTab(currentSectionKey)
+    }
+
+    private fun applySectionReload(info: DeviceInfo, sectionKey: String) {
+        if (tabPagerAdapter == null) return
+        when (sectionKey) {
+            DeviceInfoUiShared.Section.CONNECTION,
+            DeviceInfoUiShared.Section.WIRELESS,
+            -> {
+                listSimDetailRowsVisible = info.simDetailRowsVisible
+                listNetworkSchemaSignature = info.wifiNetworkRowsVisible to info.simDetailRowsVisible
+                listConnectionSchemaSignature = DeviceInfoSchema.connectionSchemaSignature(info)
+                listWirelessSchemaSignature = DeviceInfoSchema.wirelessSchemaSignature(info)
+            }
+            DeviceInfoUiShared.Section.STORAGE_MEMORY -> {
+                listExternalVolumeRowKeys = info.externalStorageVolumes.map { it.rowKey }
+            }
+            DeviceInfoUiShared.Section.VEHICLE -> {
+                listVehicleSchemaKey = info.vehicleTab.dataRowsVisible to info.vehicleTab.powertrain
+            }
+        }
+        rebuildSection(sectionKey, info)
+        if (sectionKey == DeviceInfoUiShared.Section.SENSORS) {
+            applySensorRowUpdatesFromLatestEvents()
+        }
+        if (sectionKey == currentSectionKey) {
+            currentTabList()?.let { updateScrollToTopVisibility(it) }
+        }
+    }
+
+    private fun applyDisplayUnitsRefresh(info: DeviceInfo, sectionKey: String) {
+        if (tabPagerAdapter == null) return
+        rebuildSection(sectionKey, info)
+        if (sectionKey == DeviceInfoUiShared.Section.SENSORS) {
+            applySensorRowUpdatesFromLatestEvents()
+        }
+        unitRefreshedSections.add(sectionKey)
+    }
+
+    private fun applyRefresh(info: DeviceInfo, flags: DeviceInfoUpdateFlags) {
+        if (tabPagerAdapter == null) return
+        val visible = currentSectionKey
+        if (flags.updateNetwork || flags.updateNetworkPoll) {
+            val connSig = DeviceInfoSchema.connectionSchemaSignature(info)
+            val wirelessSig = DeviceInfoSchema.wirelessSchemaSignature(info)
+            if (info.simDetailRowsVisible != listSimDetailRowsVisible ||
+                connSig != listConnectionSchemaSignature ||
+                wirelessSig != listWirelessSchemaSignature
+            ) {
+                listSimDetailRowsVisible = info.simDetailRowsVisible
+                listConnectionSchemaSignature = connSig
+                listWirelessSchemaSignature = wirelessSig
+                rebuildSection(DeviceInfoUiShared.Section.CONNECTION, info)
+                rebuildSection(DeviceInfoUiShared.Section.WIRELESS, info)
+                return
+            }
+        }
+        if (flags.updateMemory && isCurrentTab(DeviceInfoUiShared.Section.STORAGE_MEMORY)) {
+            val volumeKeys = info.externalStorageVolumes.map { it.rowKey }
+            if (volumeKeys != listExternalVolumeRowKeys) {
+                listExternalVolumeRowKeys = volumeKeys
+                rebuildSection(DeviceInfoUiShared.Section.STORAGE_MEMORY, info)
+                return
+            }
+        }
+        if (flags.updateVehicle && isCurrentTab(DeviceInfoUiShared.Section.VEHICLE)) {
+            val schemaKey = info.vehicleTab.dataRowsVisible to info.vehicleTab.powertrain
+            if (schemaKey != listVehicleSchemaKey) {
+                listVehicleSchemaKey = schemaKey
+                rebuildSection(DeviceInfoUiShared.Section.VEHICLE, info)
+                return
+            }
+        }
+        if (flags.updateBatteryBroadcast || flags.updateBatteryPoll) {
+            val batterySig = batterySchemaSignature(info)
+            if (batterySig != listBatterySchemaSignature) {
+                listBatterySchemaSignature = batterySig
+                rebuildSection(DeviceInfoUiShared.Section.BATTERY, info)
+                return
+            }
+        }
+        if (visible !in SectionRefreshPolicy.sectionsFor(flags)) return
+        val rotation = currentDisplayRotationSurface()
+        patchSection(visible, info, flags, rotation)
+    }
+
+    private fun patchSection(
+        sectionKey: String,
         info: DeviceInfo,
-        updateBattery: Boolean,
-        updateMemory: Boolean,
-        updateProcessor: Boolean = false,
-        updateNetwork: Boolean = false
+        flags: DeviceInfoUpdateFlags,
+        rotation: Int,
     ) {
-        if (adapter == null) return
+        val items = tabItems[sectionKey] ?: return
+        var changed = false
+        val next = items.toMutableList()
+        for (index in next.indices) {
+            val item = next[index]
+            if (item !is InfoItem.Row) continue
+            if (!DeviceInfoPhoneRow.shouldRefresh(
+                    item.key,
+                    flags.updateBatteryBroadcast,
+                    flags.updateBatteryPoll,
+                    flags.updateMemory,
+                    flags.updateProcessor,
+                    flags.updateNetwork,
+                    flags.updateNetworkPoll,
+                    flags.updateDisplay,
+                    flags.updateVehicle,
+                    flags.updateLocation,
+                    flags.updateDisplayUnits,
+                )
+            ) {
+                continue
+            }
+            val sensorValue = if (item.key.startsWith("row_sensor_")) {
+                sensorRowValueForUi(item.key, sensorDisplayForRow(item.key))
+            } else {
+                ""
+            }
+            val ui = DeviceInfoPhoneRow.uiState(
+                context = this,
+                key = item.key,
+                info = info,
+                displayRotation = rotation,
+                sensorDisplayValue = sensorValue,
+                fallbackNotAvailable = notAvailableText(),
+            ) ?: continue
+            if (item.title == ui.title && item.value == ui.value && item.iconResId == ui.iconResId) continue
+            next[index] = item.copy(title = ui.title, value = ui.value, iconResId = ui.iconResId)
+            changed = true
+        }
+        if (changed) publishSectionItems(sectionKey, next)
+    }
 
-        for ((index, item) in items.withIndex()) {
-            if (item is InfoItem.Row) {
-                when (item.title) {
-                    DeviceInfoUiShared.Row.LEVEL,
-                    DeviceInfoUiShared.Row.PLUGGED,
-                    DeviceInfoUiShared.Row.HEALTH,
-                    DeviceInfoUiShared.Row.TECHNOLOGY,
-                    DeviceInfoUiShared.Row.TEMPERATURE,
-                    DeviceInfoUiShared.Row.VOLTAGE,
-                    DeviceInfoUiShared.Row.CURRENT,
-                    DeviceInfoUiShared.Row.CHARGE_COUNTER,
-                    DeviceInfoUiShared.Row.CYCLE_COUNT ->
-                        if (updateBattery) {
-                            items[index] = when (item.title) {
-                                DeviceInfoUiShared.Row.LEVEL -> item.copy(
-                                    value = DeviceInfoUiShared.levelText(info),
-                                    iconResId = DeviceInfoUiShared.levelIconRes(info.batteryLevel, info.isPowerSaveMode)
-                                )
-                                DeviceInfoUiShared.Row.PLUGGED -> item.copy(value = info.plugged, iconResId = DeviceInfoUiShared.pluggedIconRes(info.plugged))
-                                DeviceInfoUiShared.Row.HEALTH -> item.copy(value = info.health, iconResId = DeviceInfoUiShared.healthIconRes(info.health))
-                                DeviceInfoUiShared.Row.TECHNOLOGY -> item.copy(value = info.technology, iconResId = R.drawable.ic_row_battery_full)
-                                DeviceInfoUiShared.Row.TEMPERATURE -> item.copy(
-                                    value = String.format("%.1f °C", info.batteryTemperatureCelsius),
-                                    iconResId = DeviceInfoUiShared.temperatureIconRes(info.batteryTemperatureCelsius)
-                                )
-                                DeviceInfoUiShared.Row.VOLTAGE -> item.copy(
-                                    value = String.format("%.2f V", info.batteryVoltageV),
-                                    iconResId = R.drawable.ic_row_voltage
-                                )
-                                DeviceInfoUiShared.Row.CURRENT -> item.copy(value = DeviceInfoUiShared.currentText(info.currentNowMicroA), iconResId = R.drawable.ic_row_current)
-                                DeviceInfoUiShared.Row.CHARGE_COUNTER -> item.copy(value = DeviceInfoUiShared.chargeCounterText(info.chargeCounterMicroAh), iconResId = R.drawable.ic_row_charge_counter)
-                                DeviceInfoUiShared.Row.CYCLE_COUNT -> item.copy(value = DeviceInfoUiShared.cycleCountText(info.cycleCount), iconResId = R.drawable.ic_row_cycle_count)
-                                else -> item
-                            }
-                            adapter?.notifyItemChanged(index)
-                        }
+    private fun sensorRowValueForUi(rowKey: String, raw: String): String {
+        if (raw != SENSOR_ROW_WAITING) return raw
+        val type = SensorRowFormat.sensorTypeForRowKey(rowKey) ?: return notAvailableText()
+        val sm = getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return notAvailableText()
+        return if (sm.getDefaultSensor(type) != null) raw else notAvailableText()
+    }
 
-                    DeviceInfoUiShared.Row.STORAGE, DeviceInfoUiShared.Row.RAM ->
-                        if (updateMemory) {
-                            when (item.title) {
-                                DeviceInfoUiShared.Row.STORAGE -> {
-                                    items[index] = item.copy(
-                                        value = info.storageSummary,
-                                        iconResId = R.drawable.ic_row_storage
-                                    )
-                                }
+    private fun sensorDisplayForRow(rowKey: String): String {
+        latestSensorEvents[rowKey]?.let { e ->
+            return SensorRowFormat.format(e.sensor.type, e.values, e.sensor, this)
+        }
+        val type = SensorRowFormat.sensorTypeForRowKey(rowKey) ?: return notAvailableText()
+        val sm = getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return notAvailableText()
+        return if (sm.getDefaultSensor(type) != null) SENSOR_ROW_WAITING else notAvailableText()
+    }
 
-                                DeviceInfoUiShared.Row.RAM -> {
-                                    items[index] = item.copy(
-                                        value = info.ramSummary,
-                                        iconResId = R.drawable.ic_row_memory
-                                    )
-                                }
-                            }
-                            adapter?.notifyItemChanged(index)
-                        }
+    private fun currentDisplayRotationSurface(): Int =
+        try {
+            window.decorView.display?.rotation
+        } catch (_: Exception) {
+            null
+        } ?: @Suppress("DEPRECATION")
+        (getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.rotation
 
-                    DeviceInfoUiShared.Row.CPU_CURRENT ->
-                        if (updateProcessor) {
-                            items[index] = item.copy(value = info.cpuCurrentFreq, iconResId = R.drawable.ic_row_speed)
-                            adapter?.notifyItemChanged(index)
-                        }
+    private fun startSensorUiRefresh() {
+        handler.removeCallbacks(sensorUiRefreshRunnable)
+        handler.post(sensorUiRefreshRunnable)
+    }
 
-                    DeviceInfoUiShared.Row.CONNECTION,
-                    DeviceInfoUiShared.Row.BLUETOOTH,
-                    DeviceInfoUiShared.Row.CELLULAR,
-                    DeviceInfoUiShared.Row.CARRIER,
-                    DeviceInfoUiShared.Row.SIM_STATE,
-                    DeviceInfoUiShared.Row.SIM_COUNTRY,
-                    DeviceInfoUiShared.Row.SIM_TYPE,
-                    DeviceInfoUiShared.Row.VPN,
-                    DeviceInfoUiShared.Row.METERED,
-                    DeviceInfoUiShared.Row.ROAMING,
-                    DeviceInfoUiShared.Row.BANDWIDTH ->
-                        if (updateNetwork) {
-                            items[index] = when (item.title) {
-                                DeviceInfoUiShared.Row.CONNECTION -> item.copy(value = info.connectionType, iconResId = DeviceInfoUiShared.connectionIconRes(info.connectionType))
-                                DeviceInfoUiShared.Row.BLUETOOTH -> item.copy(value = info.bluetoothOn?.let { if (it) "On" else "Off" } ?: "—", iconResId = R.drawable.ic_row_bluetooth)
-                                DeviceInfoUiShared.Row.CELLULAR -> item.copy(value = info.cellularType, iconResId = R.drawable.ic_row_cell_tower)
-                                DeviceInfoUiShared.Row.CARRIER -> item.copy(value = info.simCarrier, iconResId = R.drawable.ic_row_sim_card)
-                                DeviceInfoUiShared.Row.SIM_STATE -> item.copy(value = info.simState, iconResId = R.drawable.ic_row_sim_card)
-                                DeviceInfoUiShared.Row.SIM_COUNTRY -> item.copy(value = info.simCountryIso, iconResId = R.drawable.ic_row_language)
-                                DeviceInfoUiShared.Row.SIM_TYPE -> item.copy(value = info.simTypeSummary, iconResId = R.drawable.ic_row_sim_card)
-                                DeviceInfoUiShared.Row.VPN -> item.copy(value = if (info.isVpn) "Yes" else "No", iconResId = R.drawable.ic_row_vpn)
-                                DeviceInfoUiShared.Row.METERED -> item.copy(value = if (info.isMeteredConnection) "Yes" else "No", iconResId = R.drawable.ic_row_data_usage)
-                                DeviceInfoUiShared.Row.ROAMING -> item.copy(value = if (info.isRoaming) "Yes" else "No", iconResId = R.drawable.ic_row_roaming)
-                                DeviceInfoUiShared.Row.BANDWIDTH -> item.copy(
-                                    value = "${DeviceInfoUiShared.formatBandwidthKbps(info.downstreamKbps)} / ${DeviceInfoUiShared.formatBandwidthKbps(info.upstreamKbps)}",
-                                    iconResId = R.drawable.ic_row_speed
-                                )
-                                else -> item
-                            }
-                            adapter?.notifyItemChanged(index)
-                        }
+    private fun stopSensorUiRefresh() {
+        handler.removeCallbacks(sensorUiRefreshRunnable)
+    }
+
+    /** Raw sensor streams and their 200 ms UI tick only run while the Sensors tab is visible. */
+    private fun syncSensorTabUpdates() {
+        if (!activityResumed || tabPagerAdapter == null) return
+        if (isCurrentTab(DeviceInfoUiShared.Section.SENSORS)) {
+            registerStreamSensors()
+            startSensorUiRefresh()
+        } else {
+            stopSensorUiRefresh()
+            unregisterStreamSensors()
+            latestSensorEvents.clear()
+        }
+    }
+
+    /** GPS / network listeners only while the location tab is visible. */
+    private fun syncLocationTabUpdates() {
+        if (!activityResumed) return
+        if (isCurrentTab(DeviceInfoUiShared.Section.LOCATION)) {
+            registerLocationProvidersReceiver()
+            registerDeviceHeadingUpdates()
+            reconcileLocationListening()
+        } else {
+            unregisterLocationProvidersReceiver()
+            unregisterLocationUpdates()
+            unregisterDeviceHeadingUpdates()
+        }
+    }
+
+    private fun registerDeviceHeadingUpdates() {
+        if (deviceHeadingUpdatesRegistered) return
+        val sm = getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
+        DeviceHeadingStore.clear()
+        deviceHeadingReliable = true
+        headingAccelerometerValues = null
+        headingMagneticFieldValues = null
+
+        val rotationVector = sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+        deviceHeadingUpdatesRegistered = if (rotationVector != null) {
+            deviceHeadingSource = DeviceHeadingSource.ROTATION_VECTOR
+            sm.registerListener(
+                deviceHeadingListener,
+                rotationVector,
+                SensorManager.SENSOR_DELAY_UI,
+                handler,
+            )
+        } else {
+            val accelerometer = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+            val magneticField = sm.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
+            if (accelerometer == null || magneticField == null) {
+                false
+            } else {
+                deviceHeadingSource =
+                    DeviceHeadingSource.ACCELEROMETER_MAGNETIC_FIELD
+                val accelerometerRegistered = sm.registerListener(
+                    deviceHeadingListener,
+                    accelerometer,
+                    SensorManager.SENSOR_DELAY_UI,
+                    handler,
+                )
+                val magneticFieldRegistered = sm.registerListener(
+                    deviceHeadingListener,
+                    magneticField,
+                    SensorManager.SENSOR_DELAY_UI,
+                    handler,
+                )
+                val bothRegistered = accelerometerRegistered && magneticFieldRegistered
+                if (!bothRegistered) {
+                    runCatching { sm.unregisterListener(deviceHeadingListener) }
                 }
+                bothRegistered
             }
         }
     }
 
-    private fun registerBatteryReceiver() {
-        val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED).apply {
-            addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
-            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+    private fun unregisterDeviceHeadingUpdates() {
+        if (deviceHeadingUpdatesRegistered) {
+            val sm = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+            runCatching { sm?.unregisterListener(deviceHeadingListener) }
         }
-        registerReceiver(batteryReceiver, filter)
+        handler.removeCallbacks(deviceHeadingRefreshRunnable)
+        deviceHeadingRefreshScheduled = false
+        deviceHeadingUpdatesRegistered = false
+        deviceHeadingReliable = true
+        deviceHeadingSource = DeviceHeadingSource.ROTATION_VECTOR
+        headingAccelerometerValues = null
+        headingMagneticFieldValues = null
+        DeviceHeadingStore.clear()
+    }
+
+    private fun fallbackDeviceHeading(): Float? {
+        val accelerometer = headingAccelerometerValues ?: return null
+        val magneticField = headingMagneticFieldValues ?: return null
+        return DeviceHeadingCalculator.fromAccelerometerAndMagneticField(
+            accelerometer,
+            magneticField,
+            currentDisplayRotationSurface(),
+        )
+    }
+
+    private fun scheduleDeviceHeadingRefresh() {
+        if (deviceHeadingRefreshScheduled) return
+        deviceHeadingRefreshScheduled = true
+        handler.postDelayed(deviceHeadingRefreshRunnable, SENSOR_UI_REFRESH_INTERVAL_MS)
+    }
+
+    private fun registerLocationProvidersReceiver() {
+        if (locationProvidersReceiverRegistered) return
+        val filter = IntentFilter(LocationManager.PROVIDERS_CHANGED_ACTION).apply {
+            addAction(LocationManager.MODE_CHANGED_ACTION)
+        }
+        ContextCompat.registerReceiver(
+            this,
+            locationProvidersReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        locationProvidersReceiverRegistered = true
+    }
+
+    private fun unregisterLocationProvidersReceiver() {
+        if (!locationProvidersReceiverRegistered) return
+        runCatching { unregisterReceiver(locationProvidersReceiver) }
+        locationProvidersReceiverRegistered = false
+    }
+
+    /** Re-read system location state, start/stop listeners, refresh the tab. */
+    private fun reconcileLocationListening() {
+        if (!activityResumed || !isCurrentTab(DeviceInfoUiShared.Section.LOCATION)) return
+        unregisterLocationUpdates(clearLocationData = false)
+        registerLocationUpdates()
+        viewModel.refreshLocation()
+    }
+
+    private fun registerLocationUpdates() {
+        if (!SensitivePermissions.hasLocationPermission(this)) {
+            unregisterLocationUpdates()
+            return
+        }
+        val lm = getSystemService(LocationManager::class.java) ?: run {
+            unregisterLocationUpdates()
+            return
+        }
+        val locationEnabled = lm.isLocationEnabled
+        if (!locationEnabled) {
+            unregisterLocationUpdates()
+            return
+        }
+        DeviceInfoProvider.enableLocationSnapshot()
+        locationDataVisible = true
+        registerGnssStatusCallback(lm)
+        registerGooglePlayServicesLocationUpdates()
+        try {
+            val providers = listOf(
+                LocationManager.GPS_PROVIDER,
+                LocationManager.NETWORK_PROVIDER,
+            )
+            providers.forEach { provider ->
+                if (!lm.isProviderEnabled(provider)) return@forEach
+                lm.getLastKnownLocation(provider)?.let { LocationInfoStore.updateFromLocation(it) }
+                if (provider !in registeredLocationProviders) {
+                    lm.requestLocationUpdates(
+                        provider,
+                        1000L,
+                        0f,
+                        locationStreamListener,
+                        handler.looper,
+                    )
+                    registeredLocationProviders.add(provider)
+                }
+            }
+        } catch (_: SecurityException) {
+            unregisterLocationUpdates()
+        } catch (_: RuntimeException) {
+            unregisterLocationUpdates()
+        }
+    }
+
+    private fun unregisterLocationUpdates(clearLocationData: Boolean = true) {
+        val lm = getSystemService(LocationManager::class.java)
+        if (registeredLocationProviders.isNotEmpty()) {
+            runCatching { lm?.removeUpdates(locationStreamListener) }
+        }
+        if (gnssStatusCallbackRegistered) {
+            runCatching { lm?.unregisterGnssStatusCallback(gnssStatusCallback) }
+        }
+        registeredLocationProviders.clear()
+        unregisterGooglePlayServicesLocationUpdates()
+        gnssStatusCallbackRegistered = false
+        GnssInfoStore.clear()
+        if (clearLocationData) {
+            locationDataVisible = false
+            LocationInfoStore.clearMotion()
+            DeviceInfoProvider.clearLocationSnapshot()
+        }
+    }
+
+    private fun registerGooglePlayServicesLocationUpdates() {
+        if (GoogleApiAvailability.getInstance()
+                .isGooglePlayServicesAvailable(this) != ConnectionResult.SUCCESS
+        ) {
+            GooglePlayServicesLocationStore.updateStatus(
+                GooglePlayServicesLocationStatus.UNAVAILABLE,
+            )
+            return
+        }
+        if (!SensitivePermissions.hasLocationPermission(this)) return
+        performGoogleLocationOperation(googleLocationRegistration.activate())
+    }
+
+    private fun requestGooglePlayServicesLocationUpdates() {
+        val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1_000L)
+            .setMinUpdateIntervalMillis(500L)
+            .build()
+        try {
+            LocationServices.getFusedLocationProviderClient(this)
+                .requestLocationUpdates(request, googleLocationCallback, handler.looper)
+                .addOnSuccessListener {
+                    val next = googleLocationRegistration.requestSucceeded()
+                    if (googleLocationRegistration.state == AsyncRegistrationGate.State.ACTIVE) {
+                        GooglePlayServicesLocationStore.updateStatus(
+                            GooglePlayServicesLocationStatus.WAITING,
+                        )
+                        viewModel.refreshLocation()
+                    }
+                    performGoogleLocationOperation(next)
+                }
+                .addOnFailureListener {
+                    googleLocationRegistration.requestFailed()
+                    if (googleLocationRegistration.wantsActive) {
+                        GooglePlayServicesLocationStore.updateStatus(
+                            GooglePlayServicesLocationStatus.ERROR,
+                        )
+                        viewModel.refreshLocation()
+                    }
+                }
+        } catch (_: SecurityException) {
+            googleLocationRegistration.requestFailed()
+            if (googleLocationRegistration.wantsActive) {
+                GooglePlayServicesLocationStore.updateStatus(
+                    GooglePlayServicesLocationStatus.ERROR,
+                )
+            }
+        }
+    }
+
+    private fun unregisterGooglePlayServicesLocationUpdates() {
+        performGoogleLocationOperation(googleLocationRegistration.deactivate())
+        GooglePlayServicesLocationStore.clear()
+    }
+
+    private fun removeGooglePlayServicesLocationUpdates() {
+        try {
+            LocationServices.getFusedLocationProviderClient(this)
+                .removeLocationUpdates(googleLocationCallback)
+                .addOnCompleteListener {
+                    performGoogleLocationOperation(googleLocationRegistration.removalFinished())
+                }
+        } catch (_: RuntimeException) {
+            performGoogleLocationOperation(googleLocationRegistration.removalFinished())
+        }
+    }
+
+    private fun performGoogleLocationOperation(operation: AsyncRegistrationGate.Operation) {
+        when (operation) {
+            AsyncRegistrationGate.Operation.NONE -> Unit
+            AsyncRegistrationGate.Operation.REQUEST -> requestGooglePlayServicesLocationUpdates()
+            AsyncRegistrationGate.Operation.REMOVE -> removeGooglePlayServicesLocationUpdates()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun registerGnssStatusCallback(lm: LocationManager) {
+        if (gnssStatusCallbackRegistered ||
+            !SensitivePermissions.hasFineLocationPermission(this)
+        ) {
+            return
+        }
+        gnssStatusCallbackRegistered = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                lm.registerGnssStatusCallback(
+                    ContextCompat.getMainExecutor(this),
+                    gnssStatusCallback,
+                )
+            } else {
+                lm.registerGnssStatusCallback(gnssStatusCallback, handler)
+            }
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
+    private fun applySensorRowUpdatesFromLatestEvents() {
+        if (tabPagerAdapter == null || !isCurrentTab(DeviceInfoUiShared.Section.SENSORS)) return
+        val sectionKey = DeviceInfoUiShared.Section.SENSORS
+        val items = tabItems[sectionKey] ?: return
+        var changed = false
+        val next = items.toMutableList()
+        val rowIndex = tabRowIndexByKey[sectionKey].orEmpty()
+        for (rowKey in rowIndex.keys) {
+            if (!rowKey.startsWith("row_sensor_")) continue
+            val index = rowIndex[rowKey] ?: continue
+            val item = next.getOrNull(index) as? InfoItem.Row ?: continue
+            val display = sensorRowValueForUi(rowKey, sensorDisplayForRow(rowKey))
+            if (display == item.value) continue
+            next[index] = item.copy(
+                title = DeviceInfoUiShared.rowTitle(this, rowKey),
+                value = display,
+                iconResId = R.drawable.ic_row_sensor,
+            )
+            changed = true
+        }
+        if (changed) publishSectionItems(sectionKey, next)
+    }
+
+    private fun registerStreamSensors() {
+        if (tabPagerAdapter == null) return
+        unregisterStreamSensors()
+        val sm = getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
+        for (t in SensorRowFormat.streamSensorTypes) {
+            sm.getDefaultSensor(t)?.let { s ->
+                sm.registerListener(sensorStreamListener, s, SensorManager.SENSOR_DELAY_UI, handler)
+            }
+        }
+    }
+
+    private fun unregisterStreamSensors() {
+        val sm = getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
+        for (t in SensorRowFormat.streamSensorTypes) {
+            sm.getDefaultSensor(t)?.let { s ->
+                runCatching { sm.unregisterListener(sensorStreamListener, s) }
+            }
+        }
+    }
+
+    private fun refreshDisplayRotationRowItem() {
+        if (!isCurrentTab(DeviceInfoUiShared.Section.DISPLAY)) return
+        val sectionKey = DeviceInfoUiShared.Section.DISPLAY
+        val index = tabRowIndexByKey[sectionKey]
+            ?.get(DeviceInfoUiShared.Row.DISPLAY_ROTATION) ?: return
+        val item = tabItems[sectionKey]?.getOrNull(index) as? InfoItem.Row ?: return
+        val label = DeviceInfoUiShared.displayRotationLabel(this, currentDisplayRotationSurface())
+        if (item.value == label) return
+        val next = tabItems[sectionKey]?.toMutableList() ?: return
+        next[index] = item.copy(
+            title = DeviceInfoUiShared.rowTitle(this, item.key),
+            value = label,
+            iconResId = R.drawable.ic_row_display_rotation,
+        )
+        publishSectionItems(sectionKey, next)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        refreshDisplayRotationRowItem()
+    }
+
+    private fun applyPhonePollUpdate() {
+        if (tabPagerAdapter == null || !phonePollAppliesToCurrentTab()) return
+        if (isCurrentTab(DeviceInfoUiShared.Section.CONNECTION) ||
+            isCurrentTab(DeviceInfoUiShared.Section.WIRELESS)
+        ) {
+            viewModel.refresh(
+                DeviceInfoProvider.GetOptions.Network,
+                DeviceInfoUpdateFlags(
+                    updateNetwork = true,
+                    updateNetworkPoll = true,
+                ),
+            )
+            return
+        }
+        viewModel.refresh(
+            DeviceInfoProvider.GetOptions.PhonePoll,
+            DeviceInfoUpdateFlags(
+                updateMemory = true,
+                updateProcessor = true,
+                updateNetworkPoll = true,
+            ),
+        )
+    }
+
+    private fun phonePollAppliesToCurrentTab(): Boolean =
+        isCurrentTab(DeviceInfoUiShared.Section.STORAGE_MEMORY) ||
+            isCurrentTab(DeviceInfoUiShared.Section.PROCESSOR) ||
+            isCurrentTab(DeviceInfoUiShared.Section.CONNECTION) ||
+            isCurrentTab(DeviceInfoUiShared.Section.WIRELESS)
+
+    private fun applyProcessorUpdate() {
+        if (tabPagerAdapter == null || !isCurrentTab(DeviceInfoUiShared.Section.PROCESSOR)) return
+        viewModel.refresh(
+            DeviceInfoProvider.GetOptions.Processor,
+            DeviceInfoUpdateFlags(updateProcessor = true),
+        )
+    }
+
+    private fun applyDisplayUpdate() {
+        if (tabPagerAdapter == null || !isCurrentTab(DeviceInfoUiShared.Section.DISPLAY)) return
+        viewModel.refresh(
+            DeviceInfoProvider.GetOptions.Display,
+            DeviceInfoUpdateFlags(updateDisplay = true),
+        )
+    }
+
+    private fun registerBatteryReceiver() {
+        if (batteryReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_BATTERY_CHANGED)
+            addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+        }
+        ContextCompat.registerReceiver(
+            this,
+            batteryReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        batteryReceiverRegistered = true
+    }
+
+    private fun unregisterBatteryReceiver() {
+        if (!batteryReceiverRegistered) return
+        runCatching { unregisterReceiver(batteryReceiver) }
+        batteryReceiverRegistered = false
+    }
+
+    private fun registerBluetoothReceiver() {
+        if (!packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_BLUETOOTH)) return
+        val filter = IntentFilter().apply {
+            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+        }
+        ContextCompat.registerReceiver(
+            this,
+            bluetoothReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+    }
+
+    private fun registerStorageReceiver() {
+        if (storageReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_MEDIA_MOUNTED)
+            addAction(Intent.ACTION_MEDIA_UNMOUNTED)
+            addAction(Intent.ACTION_MEDIA_REMOVED)
+            addAction(Intent.ACTION_MEDIA_EJECT)
+            addAction(Intent.ACTION_MEDIA_BAD_REMOVAL)
+            addDataScheme("file")
+        }
+        ContextCompat.registerReceiver(
+            this,
+            storageReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        storageReceiverRegistered = true
+    }
+
+    private fun registerDisplayListener() {
+        if (displayListenerRegistered) return
+        val dm = getSystemService(DisplayManager::class.java) ?: return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId != Display.DEFAULT_DISPLAY) return
+                handler.post {
+                    if (!isDestroyed) applyDisplayUpdate()
+                }
+            }
+        }
+        displayListener = listener
+        dm.registerDisplayListener(listener, handler)
+        displayListenerRegistered = true
+    }
+
+    private fun unregisterDisplayListener() {
+        if (!displayListenerRegistered) return
+        val dm = getSystemService(DisplayManager::class.java) ?: return
+        displayListener?.let { runCatching { dm.unregisterDisplayListener(it) } }
+        displayListener = null
+        displayListenerRegistered = false
+    }
+
+    private fun registerThermalListener() {
+        if (thermalListenerRegistered) return
+        val pm = getSystemService(PowerManager::class.java) ?: return
+        val listener = PowerManager.OnThermalStatusChangedListener {
+            handler.post {
+                if (!isDestroyed) applyProcessorUpdate()
+            }
+        }
+        thermalStatusListener = listener
+        pm.addThermalStatusListener(listener)
+        thermalListenerRegistered = true
+    }
+
+    private fun unregisterThermalListener() {
+        if (!thermalListenerRegistered) return
+        val pm = getSystemService(PowerManager::class.java) ?: return
+        thermalStatusListener?.let { runCatching { pm.removeThermalStatusListener(it) } }
+        thermalStatusListener = null
+        thermalListenerRegistered = false
     }
 
     private fun registerNetworkCallback() {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        if (networkCallbackRegistered) return
-        runCatching {
-            cm.registerNetworkCallback(NetworkRequest.Builder().build(), networkCallback)
-            networkCallbackRegistered = true
+        if (!networkCallbackRegistered) {
+            runCatching {
+                val requestBuilder = NetworkRequest.Builder()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    requestBuilder.clearCapabilities()
+                } else {
+                    requestBuilder
+                        .removeCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+                        .removeCapability(android.net.NetworkCapabilities.NET_CAPABILITY_TRUSTED)
+                        .removeCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                }
+                val request = requestBuilder.build()
+                cm.registerNetworkCallback(request, networkCallback)
+                networkCallbackRegistered = true
+            }
         }
     }
 
     private fun unregisterNetworkCallback() {
-        if (!networkCallbackRegistered) return
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        runCatching {
-            cm.unregisterNetworkCallback(networkCallback)
-            networkCallbackRegistered = false
+        if (networkCallbackRegistered) {
+            runCatching {
+                cm.unregisterNetworkCallback(networkCallback)
+                networkCallbackRegistered = false
+            }
         }
+        DeviceInfoProvider.clearNetworkCapabilities()
     }
 
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent == null) return
+            if (intent == null || tabPagerAdapter == null ||
+                !isCurrentTab(DeviceInfoUiShared.Section.BATTERY)
+            ) return
             when (intent.action) {
-                Intent.ACTION_BATTERY_CHANGED,
-                PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> {
-                    val info = DeviceInfoProvider.get(this@MainActivity)
-                    updateDynamic(info, updateBattery = true, updateMemory = false, updateProcessor = false, updateNetwork = false)
-                }
-                BluetoothAdapter.ACTION_STATE_CHANGED -> {
-                    val info = DeviceInfoProvider.get(this@MainActivity)
-                    updateDynamic(info, updateBattery = false, updateMemory = false, updateProcessor = false, updateNetwork = true)
-                }
+                Intent.ACTION_BATTERY_CHANGED ->
+                    viewModel.refreshBatteryBroadcast(intent)
+                PowerManager.ACTION_POWER_SAVE_MODE_CHANGED ->
+                    viewModel.refreshBatteryBroadcast(null)
+            }
+        }
+    }
+
+    private val bluetoothReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            if (tabPagerAdapter == null || !isCurrentTab(DeviceInfoUiShared.Section.CONNECTION)) return
+            when (action) {
+                BluetoothAdapter.ACTION_STATE_CHANGED,
+                BluetoothDevice.ACTION_ACL_CONNECTED,
+                BluetoothDevice.ACTION_ACL_DISCONNECTED,
+                -> viewModel.refresh(
+                    DeviceInfoProvider.GetOptions.Network,
+                    DeviceInfoUpdateFlags(updateNetwork = true),
+                )
+            }
+        }
+    }
+
+    private val storageReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (tabPagerAdapter == null ||
+                !isCurrentTab(DeviceInfoUiShared.Section.STORAGE_MEMORY)
+            ) return
+            handler.post {
+                if (!isDestroyed) applyPhonePollUpdate()
             }
         }
     }
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = refreshNetwork()
-        override fun onLost(network: Network) = refreshNetwork()
-        override fun onCapabilitiesChanged(network: Network, networkCapabilities: android.net.NetworkCapabilities) = refreshNetwork()
+        override fun onLost(network: Network) {
+            DeviceInfoProvider.onNetworkLost(network)
+            refreshNetwork()
+        }
+        override fun onCapabilitiesChanged(
+            network: Network,
+            networkCapabilities: android.net.NetworkCapabilities,
+        ) {
+            DeviceInfoProvider.onNetworkCapabilitiesChanged(network, networkCapabilities)
+            refreshNetwork()
+        }
+
         private fun refreshNetwork() {
-            val info = DeviceInfoProvider.get(this@MainActivity)
-            runOnUiThread {
-                updateDynamic(info, updateBattery = false, updateMemory = false, updateProcessor = false, updateNetwork = true)
+            handler.post {
+                if (isDestroyed || tabPagerAdapter == null ||
+                    (!isCurrentTab(DeviceInfoUiShared.Section.WIRELESS) &&
+                        !isCurrentTab(DeviceInfoUiShared.Section.CONNECTION))
+                ) return@post
+                viewModel.refresh(
+                    DeviceInfoProvider.GetOptions.Network,
+                    DeviceInfoUpdateFlags(updateNetwork = true),
+                )
             }
         }
     }
 
-    private val memoryRefreshRunnable = object : Runnable {
+    private val phoneLivePollRunnable = object : Runnable {
         override fun run() {
-            val info = DeviceInfoProvider.get(this@MainActivity)
-            updateDynamic(info, updateBattery = true, updateMemory = true, updateProcessor = true, updateNetwork = false)
-            handler.postDelayed(this, MEMORY_REFRESH_MS)
+            if (!isDestroyed && tabPagerAdapter != null) {
+                applyPhonePollUpdate()
+            }
+            handler.postDelayed(this, DeviceInfoUiShared.PHONE_LIVE_POLL_INTERVAL_MS)
+        }
+    }
+
+    private val batteryLivePollRunnable = object : Runnable {
+        override fun run() {
+            if (!isDestroyed && tabPagerAdapter != null) {
+                applyBatteryPollUpdate()
+            }
+            handler.postDelayed(this, DeviceInfoUiShared.PHONE_BATTERY_POLL_INTERVAL_MS)
         }
     }
 
     companion object {
-        private const val MEMORY_REFRESH_MS = 5_000L
-        private var launchedSensitivePermissionRequestThisProcess = false
-    }
-}
-
-private sealed class InfoItem {
-    data class Section(val title: String) : InfoItem()
-    data class Row(val title: String, val value: String, val iconResId: Int) : InfoItem()
-}
-
-private class InfoAdapter(
-    private val items: List<InfoItem>
-) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
-
-    companion object {
-        const val VIEW_TYPE_SECTION = 0
-        const val VIEW_TYPE_ROW = 1
+        /** Live UI updates and polls only touch [currentSectionKey]; other tabs refresh on select. */
+        private const val SENSOR_ROW_WAITING = "—"
+        private const val SENSOR_UI_REFRESH_INTERVAL_MS = 200L
+        private const val SCROLL_TO_TOP_VISIBLE_AFTER_POSITION = 2
+        private const val STATE_SECTION_KEY = "main_section_key"
+        private const val STATE_PAGER_INDEX = "main_pager_index"
     }
 
-    override fun getItemViewType(position: Int): Int =
-        when (items[position]) {
-            is InfoItem.Section -> VIEW_TYPE_SECTION
-            is InfoItem.Row -> VIEW_TYPE_ROW
+    private val scrollToTopScrollListener = object : RecyclerView.OnScrollListener() {
+        override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+            if (recyclerView != currentTabList()) return
+            updateScrollToTopVisibility(recyclerView)
+            updateSwipeRefreshEnabledForCurrentTab()
         }
+    }
 
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder =
-        when (viewType) {
-            VIEW_TYPE_SECTION -> {
-                val view = LayoutInflater.from(parent.context)
-                    .inflate(R.layout.item_section_header, parent, false)
-                SectionViewHolder(view)
-            }
-            else -> {
-                val view = LayoutInflater.from(parent.context)
-                    .inflate(R.layout.item_info_row, parent, false)
-                RowViewHolder(view)
-            }
-        }
-
-    override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
-        when (val item = items[position]) {
-            is InfoItem.Section -> (holder as SectionViewHolder).bind(item.title)
-            is InfoItem.Row -> {
-                val isFirstInGroup = position > 0 && items[position - 1] is InfoItem.Section
-                val isLastInGroup = position == items.size - 1 || items[position + 1] is InfoItem.Section
-                val bgRes = when {
-                    isFirstInGroup && isLastInGroup -> R.drawable.bg_group_item_single
-                    isFirstInGroup -> R.drawable.bg_group_item_top
-                    isLastInGroup -> R.drawable.bg_group_item_bottom
-                    else -> R.drawable.bg_group_item_middle
+    private fun updateScrollToTopVisibility(list: RecyclerView) {
+        val layoutManager = list.layoutManager as? LinearLayoutManager ?: return
+        val show = layoutManager.findFirstVisibleItemPosition() > SCROLL_TO_TOP_VISIBLE_AFTER_POSITION
+        val container = scrollToTopContainer ?: return
+        val wasVisible = container.isVisible
+        if (show && !wasVisible) {
+            container.isVisible = true
+            container.alpha = 0f
+            container.scaleX = 0.85f
+            container.scaleY = 0.85f
+            container.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(200L)
+                .start()
+        } else if (!show && wasVisible) {
+            container.animate()
+                .alpha(0f)
+                .scaleX(0.85f)
+                .scaleY(0.85f)
+                .setDuration(150L)
+                .withEndAction {
+                    container.isVisible = false
+                    container.alpha = 1f
+                    container.scaleX = 1f
+                    container.scaleY = 1f
                 }
-                (holder as RowViewHolder).bind(item.title, item.value, item.iconResId, bgRes)
-            }
-        }
-    }
-
-    override fun getItemCount(): Int = items.size
-
-    class SectionViewHolder(view: View) : RecyclerView.ViewHolder(view) {
-        private val title: TextView = view.findViewById(R.id.section_title)
-        fun bind(text: String) { title.text = text }
-    }
-
-    class RowViewHolder(view: View) : RecyclerView.ViewHolder(view) {
-        private val icon: ImageView = view.findViewById(R.id.icon)
-        private val title: TextView = view.findViewById(R.id.title)
-        private val value: TextView = view.findViewById(R.id.value)
-        fun bind(t: String, v: String, iconResId: Int, bgResId: Int) {
-            itemView.setBackgroundResource(bgResId)
-            icon.setImageResource(iconResId)
-            title.text = t
-            value.text = v
+                .start()
+        } else if (show) {
+            container.isVisible = true
         }
     }
 }
+
+private data class AppConfigSnapshot(
+    val languageTag: String,
+    val themeMode: AppPreferences.ThemeMode,
+    val nightModeFlags: Int,
+)
