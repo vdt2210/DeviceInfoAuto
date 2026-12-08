@@ -54,6 +54,12 @@ class DeviceInfoTabFragment : Fragment() {
 
     fun recyclerView(): RecyclerView? = listView
 
+    override fun onDestroyView() {
+        listView?.adapter = null
+        listView = null
+        super.onDestroyView()
+    }
+
     companion object {
         private const val ARG_SECTION_KEY = "section_key"
 

@@ -107,7 +107,15 @@
     <string name="location_heading_accuracy_unreliable">Calibration needed</string>
     <string name="location_heading_source_rotation_vector">Rotation vector</string>
     <string name="location_heading_source_fallback">Accelerometer + magnetic field</string>
-    <string name="location_gnss_satellites_format">%1$d used / %2$d visible</string>
+    <plurals name="location_gnss_satellites_used">
+        <item quantity="one">%1$d used</item>
+        <item quantity="other">%1$d used</item>
+    </plurals>
+    <plurals name="location_gnss_satellites_visible">
+        <item quantity="one">%1$d visible</item>
+        <item quantity="other">%1$d visible</item>
+    </plurals>
+    <string name="location_gnss_satellites_separator">%1$s / %2$s</string>
     <string name="location_speed_accuracy_format">±%1$s</string>
     <string name="location_bearing_accuracy_format">±%.0f°</string>
     <string name="row_location_accuracy">Accuracy</string>
@@ -318,7 +326,10 @@
     <string name="hw_usb_host">USB host</string>
     <string name="hw_usb_accessory">USB accessory</string>
     <string name="hw_usb_type_c">USB‑C</string>
-    <string name="hw_usb_devices_attached">%1$d device(s) connected</string>
+    <plurals name="hw_usb_devices_attached">
+        <item quantity="one">%1$d device connected</item>
+        <item quantity="other">%1$d devices connected</item>
+    </plurals>
     <string name="hw_audio_output">Speaker output</string>
     <string name="hw_audio_microphone">Microphone</string>
     <string name="hw_audio_pro">Pro audio</string>
@@ -361,4 +372,8 @@
     <string name="value_no">No</string>
     <string name="value_on">On</string>
     <string name="value_off">Off</string>
+    <string name="car_next">Next</string>
+    <string name="car_refreshing">Refreshing phone data; vehicle and GPS update automatically.</string>
+    <string name="car_refresh_complete">Phone data updated.</string>
+    <string name="car_refresh_failed">Refresh failed. Please try again.</string>
 </resources>

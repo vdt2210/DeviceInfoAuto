@@ -66,7 +66,7 @@ object MeasurementUnits {
     }
 
     fun speed(context: Context, metersPerSecond: Float?): String {
-        if (metersPerSecond == null || metersPerSecond < 0f) {
+        if (metersPerSecond == null || !metersPerSecond.isFinite()) {
             return context.getString(R.string.not_available)
         }
         val locale = activeLocale(context)

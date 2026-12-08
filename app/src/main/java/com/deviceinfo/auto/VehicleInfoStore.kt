@@ -1,9 +1,8 @@
 package com.deviceinfo.auto
 
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
-import android.content.Context
-
 /** Raw vehicle telemetry from [VehicleInfoCarCollector] while the car app session is active. */
 data class VehicleHardwareSnapshot(
     val make: String? = null,
@@ -18,6 +17,8 @@ data class VehicleHardwareSnapshot(
     val odometerMeters: Long? = null,
     val fuelTypes: List<Int> = emptyList(),
     val evConnectorTypes: List<Int> = emptyList(),
+    val speedUpdatedAtMs: Long = -1L,
+    val energyUpdatedAtMs: Long = -1L,
     val lastUpdatedAtMs: Long = 0L,
     val hardwareActive: Boolean = false,
 )
@@ -29,6 +30,7 @@ data class VehicleHardwareSnapshot(
 object VehicleInfoStore {
     private val hardware = AtomicReference(VehicleHardwareSnapshot())
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
+    private val carSessionActive = AtomicBoolean(false)
 
     fun addListener(listener: () -> Unit) {
         listeners.add(listener)
@@ -45,23 +47,13 @@ object VehicleInfoStore {
 
     fun snapshot(): VehicleHardwareSnapshot = hardware.get()
 
-    private const val PREFS_NAME = "vehicle_info_store"
-    private const val KEY_CAR_SESSION_ACTIVE = "car_app_session_active"
-
-    /** Persists car-app session across AA host process / phone UI (in-memory alone is not always shared). */
-    fun setCarAppSessionActive(context: Context, active: Boolean) {
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_CAR_SESSION_ACTIVE, active)
-            .apply()
+    /** Process-local lease: abnormal process death can never leave a persisted active session behind. */
+    fun setCarAppSessionActive(active: Boolean) {
+        carSessionActive.set(active)
         listeners.forEach { it.invoke() }
     }
 
-    fun isCarAppSessionActive(context: Context): Boolean =
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_CAR_SESSION_ACTIVE, false)
+    fun isCarAppSessionActive(): Boolean = carSessionActive.get()
 
     fun clear() {
         hardware.set(VehicleHardwareSnapshot())

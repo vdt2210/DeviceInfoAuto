@@ -18,21 +18,15 @@ object LocationInfoReader {
             locationEnabled = locationEnabled,
             gpsEnabled = gpsEnabled,
             networkEnabled = networkEnabled,
-            deviceHeadingDegrees = deviceHeading,
-            hasDeviceHeading = deviceHeading != null,
-            deviceHeadingAccuracy = DeviceHeadingStore.accuracy(),
-            deviceHeadingSource = DeviceHeadingStore.source(),
+            deviceHeadingDegrees = deviceHeading.degrees,
+            hasDeviceHeading = deviceHeading.degrees != null,
+            deviceHeadingAccuracy = deviceHeading.accuracy,
+            deviceHeadingSource = deviceHeading.source,
             gnss = GnssInfoStore.snapshot(),
             googlePlayServicesLocationStatus = googleStatus,
             googlePlayServicesFix = googleFix,
         )
     }
 
-    private fun isLocationEnabled(lm: LocationManager): Boolean =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            lm.isLocationEnabled
-        } else {
-            lm.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
-                lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
-        }
+    private fun isLocationEnabled(lm: LocationManager): Boolean = lm.isLocationEnabled
 }

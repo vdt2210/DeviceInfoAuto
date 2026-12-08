@@ -13,7 +13,7 @@ class DeviceInfoCarAppService : CarAppService() {
             HostValidator.ALLOW_ALL_HOSTS_VALIDATOR
         } else {
             HostValidator.Builder(this)
-                .addAllowedHosts(R.array.hosts_allowlist)
+                .addAllowedHosts(androidx.car.app.R.array.hosts_allowlist_sample)
                 .build()
         }
     }

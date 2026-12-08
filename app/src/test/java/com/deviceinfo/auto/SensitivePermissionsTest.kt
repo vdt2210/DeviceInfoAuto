@@ -107,6 +107,20 @@ class SensitivePermissionsTest {
             SensitivePermissions.activityRequestDenied(context)
                 .contains(Manifest.permission.ACCESS_FINE_LOCATION),
         )
+        assertTrue(
+            SensitivePermissions.activityRequestDenied(context)
+                .contains(Manifest.permission.ACCESS_COARSE_LOCATION),
+        )
         assertTrue(SensitivePermissions.locationDenied(context).isNotEmpty())
+    }
+
+    @Test
+    fun locationDenied_doesNotNagForPreciseWhenCoarseIsGranted() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val shadowApp = Shadows.shadowOf(context.applicationContext as android.app.Application)
+        shadowApp.grantPermissions(Manifest.permission.ACCESS_COARSE_LOCATION)
+        shadowApp.denyPermissions(Manifest.permission.ACCESS_FINE_LOCATION)
+
+        assertTrue(SensitivePermissions.locationDenied(context).isEmpty())
     }
 }

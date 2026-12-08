@@ -2,6 +2,7 @@ package com.deviceinfo.auto
 
 import android.content.Context
 import android.hardware.SensorManager
+import java.util.Locale
 
 /** Title, value, and icon for one phone list row — shared by initial bind and live updates. */
 data class PhoneRowUi(
@@ -95,6 +96,8 @@ object DeviceInfoPhoneRow {
         -> updateNetworkPoll
 
         DeviceInfoUiShared.Row.BLUETOOTH,
+        DeviceInfoUiShared.Row.NFC,
+        DeviceInfoUiShared.Row.USB,
         DeviceInfoUiShared.Row.CAST,
         DeviceInfoUiShared.Row.AIRPLANE_MODE,
         DeviceInfoUiShared.Row.SIM_PHONE_PERMISSION,
@@ -207,7 +210,7 @@ object DeviceInfoPhoneRow {
             )
             DeviceInfoUiShared.Row.VOLTAGE -> PhoneRowUi(
                 title(key),
-                String.format("%.2f V", info.batteryVoltageV),
+                String.format(Locale.getDefault(), "%.2f V", info.batteryVoltageV),
                 R.drawable.ic_row_voltage,
             )
             DeviceInfoUiShared.Row.CURRENT -> PhoneRowUi(
@@ -218,7 +221,7 @@ object DeviceInfoPhoneRow {
             DeviceInfoUiShared.Row.POWER -> PhoneRowUi(
                 title(key),
                 DeviceInfoUiShared.instantPowerText(info.batteryVoltageV, info.currentNowMicroA),
-                R.drawable.ic_row_current,
+                R.drawable.ic_row_power,
             )
             DeviceInfoUiShared.Row.CHARGE_COUNTER -> PhoneRowUi(
                 title(key),
@@ -238,7 +241,7 @@ object DeviceInfoPhoneRow {
             DeviceInfoUiShared.Row.BATTERY_CHARGE_FULL -> PhoneRowUi(
                 title(key),
                 DeviceInfoUiShared.batteryDesignCapacityText(context, info.batteryChargeFullMicroAh),
-                R.drawable.ic_row_cycle_count,
+                R.drawable.ic_row_battery_full,
             )
             DeviceInfoUiShared.Row.BATTERY_CHARGE_FULL_SOURCE -> PhoneRowUi(
                 title(key),
@@ -256,7 +259,7 @@ object DeviceInfoPhoneRow {
             DeviceInfoUiShared.Row.CHARGE_TIME_REMAINING -> PhoneRowUi(
                 title(key),
                 DeviceInfoUiShared.chargeTimeRemainingText(context, info.chargeTimeRemainingMs),
-                R.drawable.ic_row_plugged,
+                R.drawable.ic_row_charge_time,
             )
             DeviceInfoUiShared.Row.RESOLUTION -> PhoneRowUi(
                 title(key),
@@ -266,7 +269,7 @@ object DeviceInfoPhoneRow {
             DeviceInfoUiShared.Row.DISPLAY_DIAGONAL -> PhoneRowUi(
                 title(key),
                 DeviceInfoUiShared.displayDiagonalText(context, info.displayDiagonalInches),
-                R.drawable.ic_row_density,
+                R.drawable.ic_row_display_size,
             )
             DeviceInfoUiShared.Row.DENSITY -> PhoneRowUi(
                 title(key),
@@ -286,12 +289,12 @@ object DeviceInfoPhoneRow {
             DeviceInfoUiShared.Row.HDR -> PhoneRowUi(
                 title(key),
                 DeviceInfoUiShared.displayHdrSummaryText(context, info.displayHdrSummary),
-                R.drawable.ic_row_extension,
+                R.drawable.ic_row_hdr,
             )
             DeviceInfoUiShared.Row.DISPLAY_ROTATION -> PhoneRowUi(
                 title(key),
                 DeviceInfoUiShared.displayRotationLabel(context, displayRotation),
-                R.drawable.ic_row_model,
+                R.drawable.ic_row_display_rotation,
             )
             DeviceInfoUiShared.Row.STORAGE -> PhoneRowUi(
                 title(key),
@@ -869,11 +872,7 @@ object DeviceInfoPhoneRow {
                     if (used == null || visible == null) {
                         fallbackNotAvailable
                     } else {
-                        context.getString(
-                            R.string.location_gnss_satellites_format,
-                            used,
-                            visible,
-                        )
+                        LocationInfoFormats.satellitesDisplay(context, used, visible)
                     }
                 },
                 DeviceInfoUiShared.locationRowIconRes(key),

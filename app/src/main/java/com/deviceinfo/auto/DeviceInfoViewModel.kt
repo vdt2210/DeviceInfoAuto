@@ -8,7 +8,22 @@ import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
+internal class LatestRequestGate {
+    private val generations = ConcurrentHashMap<String, AtomicLong>()
+
+    fun next(key: String): Long = generations
+        .computeIfAbsent(key) { AtomicLong() }
+        .incrementAndGet()
+
+    fun isCurrent(key: String, generation: Long): Boolean =
+        generations[key]?.get() == generation
+}
 
 /** Partial row update flags for [DeviceInfoUiEvent.Refresh]. */
 data class DeviceInfoUpdateFlags(
@@ -49,84 +64,85 @@ class DeviceInfoViewModel(application: Application) : AndroidViewModel(applicati
 
     private val _uiEvent = MutableLiveData<DeviceInfoUiEvent?>()
     val uiEvent: LiveData<DeviceInfoUiEvent?> = _uiEvent
+    private val requestGate = LatestRequestGate()
+    private val providerMutex = Mutex()
 
     fun consumeEvent() {
         _uiEvent.value = null
     }
 
     fun invalidateHardwareAndLoadFull() {
-        viewModelScope.launch {
+        launchLatest(KEY_FULL, {
             withContext(Dispatchers.IO) {
                 DeviceInfoProvider.invalidateHardwareCache()
+                DeviceInfoProvider.get(localizedContext(), DeviceInfoProvider.GetOptions.Full)
             }
-            loadFull()
-        }
+        }, DeviceInfoUiEvent::FullList)
     }
 
     fun loadFull() {
-        viewModelScope.launch {
-            val info = withContext(Dispatchers.IO) {
+        launchLatest(KEY_FULL, {
+            withContext(Dispatchers.IO) {
                 DeviceInfoProvider.get(localizedContext(), DeviceInfoProvider.GetOptions.Full)
             }
-            _uiEvent.value = DeviceInfoUiEvent.FullList(info)
-        }
+        }, DeviceInfoUiEvent::FullList)
     }
 
     /** CarInfo listener push — vehicle tab rows only (no poll). */
     fun refreshVehicle() {
-        viewModelScope.launch {
-            val info = withContext(Dispatchers.IO) {
+        launchLatest(sectionKey(DeviceInfoUiShared.Section.VEHICLE), {
+            withContext(Dispatchers.IO) {
                 DeviceInfoProvider.refreshVehicle(localizedContext())
             }
-            _uiEvent.value =
-                DeviceInfoUiEvent.Refresh(
-                    info,
-                    DeviceInfoUpdateFlags(updateVehicle = true),
-                    targetSectionKey = DeviceInfoUiShared.Section.VEHICLE,
-                )
+        }) { info ->
+            DeviceInfoUiEvent.Refresh(
+                info,
+                DeviceInfoUpdateFlags(updateVehicle = true),
+                targetSectionKey = DeviceInfoUiShared.Section.VEHICLE,
+            )
         }
     }
 
     /** Location listener / fix-age tick — location tab rows only. */
     fun refreshLocation() {
-        viewModelScope.launch {
-            val info = withContext(Dispatchers.IO) {
+        launchLatest(sectionKey(DeviceInfoUiShared.Section.LOCATION), {
+            withContext(Dispatchers.IO) {
                 DeviceInfoProvider.refreshLocation(localizedContext())
             }
-            _uiEvent.value =
-                DeviceInfoUiEvent.Refresh(
-                    info,
-                    DeviceInfoUpdateFlags(updateLocation = true),
-                    targetSectionKey = DeviceInfoUiShared.Section.LOCATION,
-                )
+        }) { info ->
+            DeviceInfoUiEvent.Refresh(
+                info,
+                DeviceInfoUpdateFlags(updateLocation = true),
+                targetSectionKey = DeviceInfoUiShared.Section.LOCATION,
+            )
         }
     }
 
     fun refreshDisplayUnits(sectionKey: String) {
-        viewModelScope.launch {
-            val info = withContext(Dispatchers.IO) {
+        launchLatest(sectionKey(sectionKey), {
+            withContext(Dispatchers.IO) {
                 DeviceInfoProvider.refreshDisplayUnits(localizedContext(), sectionKey)
             }
-            _uiEvent.value =
-                DeviceInfoUiEvent.Refresh(
-                    info,
-                    DeviceInfoUpdateFlags(updateDisplayUnits = true),
-                    targetSectionKey = sectionKey,
-                )
+        }) { info ->
+            DeviceInfoUiEvent.Refresh(
+                info,
+                DeviceInfoUpdateFlags(updateDisplayUnits = true),
+                targetSectionKey = sectionKey,
+            )
         }
     }
 
     fun refreshTab(sectionKey: String) {
-        viewModelScope.launch {
-            val info = withContext(Dispatchers.IO) {
+        launchLatest(sectionKey(sectionKey), {
+            withContext(Dispatchers.IO) {
                 DeviceInfoProvider.refreshSection(localizedContext(), sectionKey)
             }
-            _uiEvent.value =
-                DeviceInfoUiEvent.Refresh(
-                    info = info,
-                    flags = DeviceInfoUpdateFlags(),
-                    targetSectionKey = sectionKey,
-                )
+        }) { info ->
+            DeviceInfoUiEvent.Refresh(
+                info = info,
+                flags = DeviceInfoUpdateFlags(),
+                targetSectionKey = sectionKey,
+            )
         }
     }
 
@@ -134,54 +150,78 @@ class DeviceInfoViewModel(application: Application) : AndroidViewModel(applicati
         options: DeviceInfoProvider.GetOptions,
         flags: DeviceInfoUpdateFlags,
     ) {
-        viewModelScope.launch {
-            val info = withContext(Dispatchers.IO) {
+        launchLatest("options:$options", {
+            withContext(Dispatchers.IO) {
                 DeviceInfoProvider.get(localizedContext(), options)
             }
-            _uiEvent.value = DeviceInfoUiEvent.Refresh(info, flags)
-        }
+        }) { info -> DeviceInfoUiEvent.Refresh(info, flags) }
     }
 
     /** [Intent.ACTION_BATTERY_CHANGED] / power saver — broadcast-owned battery fields only. */
     fun refreshBatteryBroadcast(batteryIntent: android.content.Intent? = null) {
-        viewModelScope.launch {
-            val info = withContext(Dispatchers.IO) {
+        launchLatest(KEY_BATTERY_BROADCAST, {
+            withContext(Dispatchers.IO) {
                 DeviceInfoProvider.refreshBatteryBroadcast(localizedContext(), batteryIntent)
             }
-            _uiEvent.value =
-                DeviceInfoUiEvent.Refresh(
-                    info,
-                    DeviceInfoUpdateFlags(updateBatteryBroadcast = true),
-                )
+        }) { info ->
+            DeviceInfoUiEvent.Refresh(
+                info,
+                DeviceInfoUpdateFlags(updateBatteryBroadcast = true),
+            )
         }
     }
 
     /** Periodic telemetry — poll-owned battery fields only (current, voltage, power, charge ETA). */
     fun refreshBatteryPoll() {
-        viewModelScope.launch {
-            val info = withContext(Dispatchers.IO) {
+        launchLatest(KEY_BATTERY_POLL, {
+            withContext(Dispatchers.IO) {
                 DeviceInfoProvider.refreshBatteryPoll(localizedContext())
             }
-            _uiEvent.value =
-                DeviceInfoUiEvent.Refresh(
-                    info,
-                    DeviceInfoUpdateFlags(updateBatteryPoll = true),
-                )
+        }) { info ->
+            DeviceInfoUiEvent.Refresh(
+                info,
+                DeviceInfoUpdateFlags(updateBatteryPoll = true),
+            )
         }
     }
 
     /** One-shot refresh when the activity returns to the foreground (visible tab only). */
     fun refreshOnResume(sectionKey: String) {
-        viewModelScope.launch {
-            val info = withContext(Dispatchers.IO) {
+        launchLatest(sectionKey(sectionKey), {
+            withContext(Dispatchers.IO) {
                 DeviceInfoProvider.refreshSection(localizedContext(), sectionKey)
             }
-            _uiEvent.value =
-                DeviceInfoUiEvent.Refresh(
-                    info,
-                    DeviceInfoUpdateFlags(),
-                    targetSectionKey = sectionKey,
-                )
+        }) { info ->
+            DeviceInfoUiEvent.Refresh(
+                info,
+                DeviceInfoUpdateFlags(),
+                targetSectionKey = sectionKey,
+            )
         }
+    }
+
+    private fun launchLatest(
+        key: String,
+        read: suspend () -> DeviceInfo,
+        event: (DeviceInfo) -> DeviceInfoUiEvent,
+    ) {
+        val generation = requestGate.next(key)
+        viewModelScope.launch {
+            val info = providerMutex.withLock {
+                if (!requestGate.isCurrent(key, generation)) return@launch
+                read()
+            }
+            if (requestGate.isCurrent(key, generation)) {
+                _uiEvent.value = event(info)
+            }
+        }
+    }
+
+    private fun sectionKey(sectionKey: String): String = "section:$sectionKey"
+
+    private companion object {
+        const val KEY_FULL = "full"
+        const val KEY_BATTERY_BROADCAST = "battery:broadcast"
+        const val KEY_BATTERY_POLL = "battery:poll"
     }
 }

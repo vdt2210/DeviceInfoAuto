@@ -36,6 +36,7 @@ import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
 import androidx.core.content.ContextCompat
+import androidx.core.view.isVisible
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
@@ -96,8 +97,8 @@ class MainActivity : AppCompatActivity(), DeviceInfoTabFragment.Host {
             handler.postDelayed(this, SENSOR_UI_REFRESH_INTERVAL_MS)
         }
     }
-    private var locationUpdatesRegistered = false
-    private var googleLocationUpdatesRegistered = false
+    private var locationDataVisible = false
+    private val googleLocationRegistration = AsyncRegistrationGate()
     private var gnssStatusCallbackRegistered = false
     private var locationProvidersReceiverRegistered = false
     private var deviceHeadingUpdatesRegistered = false
@@ -152,16 +153,19 @@ class MainActivity : AppCompatActivity(), DeviceInfoTabFragment.Host {
     private val registeredLocationProviders = mutableSetOf<String>()
     private val gnssStatusCallback = object : GnssStatus.Callback() {
         override fun onFirstFix(ttffMillis: Int) {
+            if (!locationDataVisible) return
             GnssInfoStore.updateTimeToFirstFix(ttffMillis)
             viewModel.refreshLocation()
         }
 
         override fun onSatelliteStatusChanged(status: GnssStatus) {
+            if (!locationDataVisible) return
             GnssInfoStore.updateStatus(status)
             scheduleDeviceHeadingRefresh()
         }
     }
     private val locationStreamListener = LocationListener { location ->
+        if (!locationDataVisible) return@LocationListener
         LocationInfoStore.updateFromLocation(location)
         if (activityResumed && isCurrentTab(DeviceInfoUiShared.Section.LOCATION)) {
             viewModel.refreshLocation()
@@ -169,6 +173,9 @@ class MainActivity : AppCompatActivity(), DeviceInfoTabFragment.Host {
     }
     private val googleLocationCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
+            if (!locationDataVisible ||
+                googleLocationRegistration.state != AsyncRegistrationGate.State.ACTIVE
+            ) return
             result.lastLocation?.let(GooglePlayServicesLocationStore::update)
             if (activityResumed && isCurrentTab(DeviceInfoUiShared.Section.LOCATION)) {
                 viewModel.refreshLocation()
@@ -231,7 +238,7 @@ class MainActivity : AppCompatActivity(), DeviceInfoTabFragment.Host {
             currentTabList()?.smoothScrollToPosition(0)
         }
         swipeRefreshLayout?.apply {
-            setColorSchemeColors(obtainStyledColor(com.google.android.material.R.attr.colorPrimary))
+            setColorSchemeColors(obtainStyledColor(androidx.appcompat.R.attr.colorPrimary))
             setProgressBackgroundColorSchemeColor(obtainStyledColor(com.google.android.material.R.attr.colorSurface))
             setOnChildScrollUpCallback { _, _ ->
                 currentTabList()?.canScrollVertically(-1) == true
@@ -245,14 +252,15 @@ class MainActivity : AppCompatActivity(), DeviceInfoTabFragment.Host {
         viewModel.uiEvent.observe(this) { event ->
             if (event == null) return@observe
             when (event) {
-                is DeviceInfoUiEvent.FullList -> bindFullList(event.info)
+                is DeviceInfoUiEvent.FullList -> bindFullList(locationSafeInfo(event.info))
                 is DeviceInfoUiEvent.Refresh -> {
+                    val info = locationSafeInfo(event.info)
                     when {
                         event.flags.updateDisplayUnits && event.targetSectionKey != null ->
-                            applyDisplayUnitsRefresh(event.info, event.targetSectionKey)
+                            applyDisplayUnitsRefresh(info, event.targetSectionKey)
                         event.targetSectionKey != null ->
-                            applySectionReload(event.info, event.targetSectionKey)
-                        else -> applyRefresh(event.info, event.flags)
+                            applySectionReload(info, event.targetSectionKey)
+                        else -> applyRefresh(info, event.flags)
                     }
                     if (swipeRefreshLayout?.isRefreshing == true) {
                         swipeRefreshLayout?.isRefreshing = false
@@ -265,6 +273,9 @@ class MainActivity : AppCompatActivity(), DeviceInfoTabFragment.Host {
         registerCarConnectionObserver()
         registerVehicleStoreListener()
     }
+
+    private fun locationSafeInfo(info: DeviceInfo): DeviceInfo =
+        if (locationDataVisible) info else DeviceInfoProvider.run { info.withoutLocationData() }
 
     private fun registerCarConnectionObserver() {
         val connection = CarConnection(this)
@@ -392,22 +403,15 @@ class MainActivity : AppCompatActivity(), DeviceInfoTabFragment.Host {
     }
 
     private fun ensureSectionUnitsFresh(sectionKey: String) {
-        if (tabPagerAdapter == null || !sectionUsesDisplayUnits(sectionKey)) return
+        if (tabPagerAdapter == null || !SectionRefreshPolicy.usesDisplayUnits(sectionKey)) return
         if (sectionKey in unitRefreshedSections) return
         viewModel.refreshDisplayUnits(sectionKey)
     }
 
-    private fun sectionUsesDisplayUnits(sectionKey: String): Boolean =
-        sectionKey == DeviceInfoUiShared.Section.BATTERY ||
-            sectionKey == DeviceInfoUiShared.Section.PROCESSOR ||
-            sectionKey == DeviceInfoUiShared.Section.SENSORS ||
-            sectionKey == DeviceInfoUiShared.Section.LOCATION ||
-            sectionKey == DeviceInfoUiShared.Section.VEHICLE
-
     private fun markAllUnitSectionsFresh(keys: List<String>) {
         appliedUnitMode = AppPreferences(this).getUnitMode()
         unitRefreshedSections.clear()
-        keys.filterTo(unitRefreshedSections, ::sectionUsesDisplayUnits)
+        keys.filterTo(unitRefreshedSections, SectionRefreshPolicy::usesDisplayUnits)
     }
 
     private fun resumeVisibleUpdates() {
@@ -778,29 +782,9 @@ class MainActivity : AppCompatActivity(), DeviceInfoTabFragment.Host {
                 return
             }
         }
-        if (visible !in sectionsForFlags(flags)) return
+        if (visible !in SectionRefreshPolicy.sectionsFor(flags)) return
         val rotation = currentDisplayRotationSurface()
         patchSection(visible, info, flags, rotation)
-    }
-
-    private fun sectionsForFlags(flags: DeviceInfoUpdateFlags): Set<String> = buildSet {
-        if (flags.updateBatteryBroadcast || flags.updateBatteryPoll) {
-            add(DeviceInfoUiShared.Section.BATTERY)
-        }
-        if (flags.updateDisplay) add(DeviceInfoUiShared.Section.DISPLAY)
-        if (flags.updateMemory) add(DeviceInfoUiShared.Section.STORAGE_MEMORY)
-        if (flags.updateNetwork) {
-            add(DeviceInfoUiShared.Section.CONNECTION)
-            add(DeviceInfoUiShared.Section.WIRELESS)
-        }
-        if (flags.updateNetworkPoll) {
-            add(DeviceInfoUiShared.Section.WIRELESS)
-        }
-        if (flags.updateProcessor) {
-            add(DeviceInfoUiShared.Section.PROCESSOR)
-        }
-        if (flags.updateVehicle) add(DeviceInfoUiShared.Section.VEHICLE)
-        if (flags.updateLocation) add(DeviceInfoUiShared.Section.LOCATION)
     }
 
     private fun patchSection(
@@ -991,9 +975,7 @@ class MainActivity : AppCompatActivity(), DeviceInfoTabFragment.Host {
     private fun registerLocationProvidersReceiver() {
         if (locationProvidersReceiverRegistered) return
         val filter = IntentFilter(LocationManager.PROVIDERS_CHANGED_ACTION).apply {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                addAction(LocationManager.MODE_CHANGED_ACTION)
-            }
+            addAction(LocationManager.MODE_CHANGED_ACTION)
         }
         ContextCompat.registerReceiver(
             this,
@@ -1013,7 +995,7 @@ class MainActivity : AppCompatActivity(), DeviceInfoTabFragment.Host {
     /** Re-read system location state, start/stop listeners, refresh the tab. */
     private fun reconcileLocationListening() {
         if (!activityResumed || !isCurrentTab(DeviceInfoUiShared.Section.LOCATION)) return
-        unregisterLocationUpdates()
+        unregisterLocationUpdates(clearLocationData = false)
         registerLocationUpdates()
         viewModel.refreshLocation()
     }
@@ -1023,19 +1005,17 @@ class MainActivity : AppCompatActivity(), DeviceInfoTabFragment.Host {
             unregisterLocationUpdates()
             return
         }
-        val lm = getSystemService(LocationManager::class.java) ?: return
-        val locationEnabled = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            lm.isLocationEnabled
-        } else {
-            lm.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
-                lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
-        }
-        if (!locationEnabled) {
-            LocationInfoStore.clearMotion()
-            GnssInfoStore.clear()
+        val lm = getSystemService(LocationManager::class.java) ?: run {
             unregisterLocationUpdates()
             return
         }
+        val locationEnabled = lm.isLocationEnabled
+        if (!locationEnabled) {
+            unregisterLocationUpdates()
+            return
+        }
+        DeviceInfoProvider.enableLocationSnapshot()
+        locationDataVisible = true
         registerGnssStatusCallback(lm)
         registerGooglePlayServicesLocationUpdates()
         try {
@@ -1057,29 +1037,33 @@ class MainActivity : AppCompatActivity(), DeviceInfoTabFragment.Host {
                     registeredLocationProviders.add(provider)
                 }
             }
-            locationUpdatesRegistered = registeredLocationProviders.isNotEmpty()
         } catch (_: SecurityException) {
+            unregisterLocationUpdates()
+        } catch (_: RuntimeException) {
             unregisterLocationUpdates()
         }
     }
 
-    private fun unregisterLocationUpdates() {
+    private fun unregisterLocationUpdates(clearLocationData: Boolean = true) {
         val lm = getSystemService(LocationManager::class.java)
-        if (locationUpdatesRegistered) {
+        if (registeredLocationProviders.isNotEmpty()) {
             runCatching { lm?.removeUpdates(locationStreamListener) }
         }
         if (gnssStatusCallbackRegistered) {
             runCatching { lm?.unregisterGnssStatusCallback(gnssStatusCallback) }
         }
         registeredLocationProviders.clear()
-        locationUpdatesRegistered = false
         unregisterGooglePlayServicesLocationUpdates()
         gnssStatusCallbackRegistered = false
         GnssInfoStore.clear()
+        if (clearLocationData) {
+            locationDataVisible = false
+            LocationInfoStore.clearMotion()
+            DeviceInfoProvider.clearLocationSnapshot()
+        }
     }
 
     private fun registerGooglePlayServicesLocationUpdates() {
-        if (googleLocationUpdatesRegistered) return
         if (GoogleApiAvailability.getInstance()
                 .isGooglePlayServicesAvailable(this) != ConnectionResult.SUCCESS
         ) {
@@ -1089,6 +1073,10 @@ class MainActivity : AppCompatActivity(), DeviceInfoTabFragment.Host {
             return
         }
         if (!SensitivePermissions.hasLocationPermission(this)) return
+        performGoogleLocationOperation(googleLocationRegistration.activate())
+    }
+
+    private fun requestGooglePlayServicesLocationUpdates() {
         val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1_000L)
             .setMinUpdateIntervalMillis(500L)
             .build()
@@ -1096,32 +1084,57 @@ class MainActivity : AppCompatActivity(), DeviceInfoTabFragment.Host {
             LocationServices.getFusedLocationProviderClient(this)
                 .requestLocationUpdates(request, googleLocationCallback, handler.looper)
                 .addOnSuccessListener {
-                    googleLocationUpdatesRegistered = true
-                    GooglePlayServicesLocationStore.updateStatus(
-                        GooglePlayServicesLocationStatus.WAITING,
-                    )
-                    viewModel.refreshLocation()
+                    val next = googleLocationRegistration.requestSucceeded()
+                    if (googleLocationRegistration.state == AsyncRegistrationGate.State.ACTIVE) {
+                        GooglePlayServicesLocationStore.updateStatus(
+                            GooglePlayServicesLocationStatus.WAITING,
+                        )
+                        viewModel.refreshLocation()
+                    }
+                    performGoogleLocationOperation(next)
                 }
                 .addOnFailureListener {
-                    GooglePlayServicesLocationStore.updateStatus(
-                        GooglePlayServicesLocationStatus.ERROR,
-                    )
-                    viewModel.refreshLocation()
+                    googleLocationRegistration.requestFailed()
+                    if (googleLocationRegistration.wantsActive) {
+                        GooglePlayServicesLocationStore.updateStatus(
+                            GooglePlayServicesLocationStatus.ERROR,
+                        )
+                        viewModel.refreshLocation()
+                    }
                 }
         } catch (_: SecurityException) {
-            GooglePlayServicesLocationStore.updateStatus(
-                GooglePlayServicesLocationStatus.ERROR,
-            )
+            googleLocationRegistration.requestFailed()
+            if (googleLocationRegistration.wantsActive) {
+                GooglePlayServicesLocationStore.updateStatus(
+                    GooglePlayServicesLocationStatus.ERROR,
+                )
+            }
         }
     }
 
     private fun unregisterGooglePlayServicesLocationUpdates() {
-        if (googleLocationUpdatesRegistered) {
+        performGoogleLocationOperation(googleLocationRegistration.deactivate())
+        GooglePlayServicesLocationStore.clear()
+    }
+
+    private fun removeGooglePlayServicesLocationUpdates() {
+        try {
             LocationServices.getFusedLocationProviderClient(this)
                 .removeLocationUpdates(googleLocationCallback)
+                .addOnCompleteListener {
+                    performGoogleLocationOperation(googleLocationRegistration.removalFinished())
+                }
+        } catch (_: RuntimeException) {
+            performGoogleLocationOperation(googleLocationRegistration.removalFinished())
         }
-        googleLocationUpdatesRegistered = false
-        GooglePlayServicesLocationStore.clear()
+    }
+
+    private fun performGoogleLocationOperation(operation: AsyncRegistrationGate.Operation) {
+        when (operation) {
+            AsyncRegistrationGate.Operation.NONE -> Unit
+            AsyncRegistrationGate.Operation.REQUEST -> requestGooglePlayServicesLocationUpdates()
+            AsyncRegistrationGate.Operation.REMOVE -> removeGooglePlayServicesLocationUpdates()
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -1200,7 +1213,7 @@ class MainActivity : AppCompatActivity(), DeviceInfoTabFragment.Host {
         next[index] = item.copy(
             title = DeviceInfoUiShared.rowTitle(this, item.key),
             value = label,
-            iconResId = R.drawable.ic_row_model,
+            iconResId = R.drawable.ic_row_display_rotation,
         )
         publishSectionItems(sectionKey, next)
     }
@@ -1338,7 +1351,7 @@ class MainActivity : AppCompatActivity(), DeviceInfoTabFragment.Host {
     }
 
     private fun registerThermalListener() {
-        if (thermalListenerRegistered || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (thermalListenerRegistered) return
         val pm = getSystemService(PowerManager::class.java) ?: return
         val listener = PowerManager.OnThermalStatusChangedListener {
             handler.post {
@@ -1351,7 +1364,7 @@ class MainActivity : AppCompatActivity(), DeviceInfoTabFragment.Host {
     }
 
     private fun unregisterThermalListener() {
-        if (!thermalListenerRegistered || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (!thermalListenerRegistered) return
         val pm = getSystemService(PowerManager::class.java) ?: return
         thermalStatusListener?.let { runCatching { pm.removeThermalStatusListener(it) } }
         thermalStatusListener = null
@@ -1497,9 +1510,9 @@ class MainActivity : AppCompatActivity(), DeviceInfoTabFragment.Host {
         val layoutManager = list.layoutManager as? LinearLayoutManager ?: return
         val show = layoutManager.findFirstVisibleItemPosition() > SCROLL_TO_TOP_VISIBLE_AFTER_POSITION
         val container = scrollToTopContainer ?: return
-        val wasVisible = container.visibility == View.VISIBLE
+        val wasVisible = container.isVisible
         if (show && !wasVisible) {
-            container.visibility = View.VISIBLE
+            container.isVisible = true
             container.alpha = 0f
             container.scaleX = 0.85f
             container.scaleY = 0.85f
@@ -1516,14 +1529,14 @@ class MainActivity : AppCompatActivity(), DeviceInfoTabFragment.Host {
                 .scaleY(0.85f)
                 .setDuration(150L)
                 .withEndAction {
-                    container.visibility = View.GONE
+                    container.isVisible = false
                     container.alpha = 1f
                     container.scaleX = 1f
                     container.scaleY = 1f
                 }
                 .start()
         } else if (show) {
-            container.visibility = View.VISIBLE
+            container.isVisible = true
         }
     }
 }

@@ -97,16 +97,18 @@ object DeviceInfoSchema {
     )
 
     fun carSchema(): List<Pair<String, List<String>>> = listOf(
-        DeviceInfoUiShared.Section.BATTERY to listOf(
+        DeviceInfoUiShared.Section.DEVICE to listOf(
             DeviceInfoUiShared.Row.LEVEL,
-            DeviceInfoUiShared.Row.PLUGGED,
-            DeviceInfoUiShared.Row.HEALTH,
             DeviceInfoUiShared.Row.TEMPERATURE,
-            DeviceInfoUiShared.Row.CURRENT,
-            DeviceInfoUiShared.Row.POWER,
-        ),
-        DeviceInfoUiShared.Section.RAM to listOf(
+            DeviceInfoUiShared.Row.PLUGGED,
             DeviceInfoUiShared.Row.RAM,
+            DeviceInfoUiShared.Row.CONNECTION,
+            DeviceInfoUiShared.Row.INTERNET_VALIDATED,
+        ),
+        DeviceInfoUiShared.Section.BATTERY to listOf(
+            DeviceInfoUiShared.Row.HEALTH,
+            DeviceInfoUiShared.Row.POWER,
+            DeviceInfoUiShared.Row.CURRENT,
         ),
     )
 

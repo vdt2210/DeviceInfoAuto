@@ -55,6 +55,20 @@ object LocationInfoFormats {
     fun accuracyDisplay(context: Context, meters: Float?): String =
         MeasurementUnits.horizontalAccuracy(context, meters)
 
+    fun satellitesDisplay(context: Context, used: Int, visible: Int): String {
+        val usedText = context.resources.getQuantityString(
+            R.plurals.location_gnss_satellites_used,
+            used,
+            used,
+        )
+        val visibleText = context.resources.getQuantityString(
+            R.plurals.location_gnss_satellites_visible,
+            visible,
+            visible,
+        )
+        return context.getString(R.string.location_gnss_satellites_separator, usedText, visibleText)
+    }
+
     private fun cardinalLabel(context: Context, degrees: Float): String {
         val index = ((degrees + 22.5f) / 45f).toInt() % 8
         val labels = context.resources.getStringArray(R.array.location_cardinals)

@@ -1,32 +1,35 @@
 package com.deviceinfo.auto
 
+import java.util.concurrent.atomic.AtomicReference
+
+data class DeviceHeadingSnapshot(
+    val degrees: Float? = null,
+    val accuracy: Int? = null,
+    val source: DeviceHeadingSource? = null,
+)
+
 /** Latest orientation-derived device heading, independent from GPS movement bearing. */
 object DeviceHeadingStore {
 
-    @Volatile
-    private var headingDegrees: Float? = null
-    @Volatile
-    private var accuracy: Int? = null
-    @Volatile
-    private var source: DeviceHeadingSource? = null
+    private val state = AtomicReference(DeviceHeadingSnapshot())
 
     fun update(degrees: Float, headingSource: DeviceHeadingSource) {
-        headingDegrees = degrees.takeIf { it.isFinite() }
-        source = headingSource
+        state.updateAndGet {
+            it.copy(
+                degrees = degrees.takeIf { it.isFinite() },
+                source = headingSource,
+            )
+        }
     }
 
-    fun snapshot(): Float? = headingDegrees
-    fun accuracy(): Int? = accuracy
-    fun source(): DeviceHeadingSource? = source
+    fun snapshot(): DeviceHeadingSnapshot = state.get()
 
     fun updateAccuracy(sensorAccuracy: Int) {
-        accuracy = sensorAccuracy
+        state.updateAndGet { it.copy(accuracy = sensorAccuracy) }
     }
 
     fun clear() {
-        headingDegrees = null
-        accuracy = null
-        source = null
+        state.set(DeviceHeadingSnapshot())
     }
 }
 

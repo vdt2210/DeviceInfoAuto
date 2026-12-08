@@ -6,8 +6,11 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.location.Location
+import android.util.Log
+import androidx.car.app.CarToast
 import androidx.car.app.CarContext
 import androidx.car.app.Screen
+import androidx.car.app.constraints.ConstraintManager
 import androidx.car.app.model.Action
 import androidx.car.app.model.CarColor
 import androidx.car.app.model.CarIcon
@@ -27,7 +30,11 @@ import java.util.concurrent.Executors
  * Android Auto telemetry. The visible row structure stays fixed and all updates pass through
  * one rendered-model scheduler so the host is not asked to rebuild the list unnecessarily.
  */
-class DeviceInfoScreen(carContext: CarContext) : Screen(carContext) {
+class DeviceInfoScreen(
+    carContext: CarContext,
+    private val sectionIndex: Int? = null,
+    private val pageIndex: Int = 0,
+) : Screen(carContext) {
 
     private val appCtx: Context = carContext.applicationContext
     private val mainExecutor = ContextCompat.getMainExecutor(carContext)
@@ -36,7 +43,7 @@ class DeviceInfoScreen(carContext: CarContext) : Screen(carContext) {
 
     /** The model actually delivered to the host, not raw sensor values. */
     private var displayedModel: CarScreenRenderModel? = null
-    private var pendingModel: CarScreenRenderModel? = null
+    private var phoneInfoUpdatedAtMs = 0L
     private var lastInvalidateAtMs = 0L
     private var refreshDirty = false
     private var forceRefresh = false
@@ -50,11 +57,10 @@ class DeviceInfoScreen(carContext: CarContext) : Screen(carContext) {
     private val coalescedInvalidateRunnable = Runnable {
         if (!refreshDirty) return@Runnable
         refreshDirty = false
-        val candidate = buildRenderModel()
+        val candidate = limitToHostCapacity(buildRenderModel())
         val shouldRefresh = CarScreenRefresh.shouldRefresh(displayedModel, candidate, forceRefresh)
         forceRefresh = false
         if (shouldRefresh) {
-            pendingModel = candidate
             lastInvalidateAtMs = SystemClock.elapsedRealtime()
             invalidate()
         }
@@ -63,6 +69,7 @@ class DeviceInfoScreen(carContext: CarContext) : Screen(carContext) {
     private val telemetryPollRunnable = object : Runnable {
         override fun run() {
             // Battery, RAM and connectivity have no complete event stream on all supported devices.
+            markRefreshDirty() // Expire stale values even when a provider stops emitting.
             requestPhoneTelemetryRefresh()
             handler.postDelayed(this, DeviceInfoUiShared.CAR_TELEMETRY_POLL_INTERVAL_MS)
         }
@@ -74,6 +81,8 @@ class DeviceInfoScreen(carContext: CarContext) : Screen(carContext) {
             lifecycleGeneration++
             VehicleInfoStore.addListener(storeListener)
             CarLocationStore.addListener(storeListener)
+            CarGnssInfoStore.addListener(storeListener)
+            markRefreshDirty()
             handler.removeCallbacks(telemetryPollRunnable)
             handler.post(telemetryPollRunnable)
         }
@@ -83,11 +92,11 @@ class DeviceInfoScreen(carContext: CarContext) : Screen(carContext) {
             lifecycleGeneration++
             VehicleInfoStore.removeListener(storeListener)
             CarLocationStore.removeListener(storeListener)
+            CarGnssInfoStore.removeListener(storeListener)
             handler.removeCallbacks(telemetryPollRunnable)
             handler.removeCallbacks(coalescedInvalidateRunnable)
             refreshDirty = false
             forceRefresh = false
-            pendingModel = null
             forceInFlightRefresh = false
         }
 
@@ -122,8 +131,10 @@ class DeviceInfoScreen(carContext: CarContext) : Screen(carContext) {
     }
 
     override fun onGetTemplate(): Template {
-        val model = pendingModel ?: buildRenderModel()
-        pendingModel = null
+        // Read current stores when the host actually asks for a template.
+        val fullModel = buildRenderModel()
+        val pageCount = pageCount(fullModel)
+        val model = limitToHostCapacity(fullModel)
         displayedModel = model
         lastInvalidateAtMs = SystemClock.elapsedRealtime()
         val refreshAction = Action.Builder()
@@ -135,8 +146,12 @@ class DeviceInfoScreen(carContext: CarContext) : Screen(carContext) {
             }
             .build()
         val header = Header.Builder()
-            .setTitle(model.title)
+            .setTitle(if (pageCount > 1) "${model.title} (${pageIndex + 1}/$pageCount)" else model.title)
             .addEndHeaderAction(refreshAction)
+            .apply {
+                if (sectionIndex != null || pageIndex > 0) setStartHeaderAction(Action.BACK)
+                if (pageIndex < pageCount - 1) addEndHeaderAction(nextPageAction())
+            }
             .build()
 
         return ListTemplate.Builder()
@@ -149,7 +164,13 @@ class DeviceInfoScreen(carContext: CarContext) : Screen(carContext) {
                                 Row.Builder()
                                     .setTitle(row.title)
                                     .setImage(icon(row.iconResId), Row.IMAGE_TYPE_LARGE)
-                                    .apply { row.texts.take(MAX_CAR_ROW_TEXT_LINES).forEach(::addText) }
+                                    .apply {
+                                        row.texts.take(MAX_CAR_ROW_TEXT_LINES).forEach(::addText)
+                                        row.targetSection?.let { target ->
+                                            setBrowsable(true)
+                                            setOnClickListener { screenManager.push(DeviceInfoScreen(carContext, target)) }
+                                        }
+                                    }
                                     .build(),
                             )
                         }
@@ -161,8 +182,25 @@ class DeviceInfoScreen(carContext: CarContext) : Screen(carContext) {
     }
 
     private fun buildRenderModel(): CarScreenRenderModel {
+        val model = buildTelemetryModel()
+        sectionIndex?.let { index ->
+            val section = model.sections[index]
+            return model.copy(title = section.title, sections = listOf(section))
+        }
+        if (model.sections.sumOf { it.rows.size } <= hostRowLimit()) return model
+        // Keep groups reachable without silently discarding the tail of a long list.
+        // Each group opens a child screen, so Back returns to the group menu.
+        return model.copy(sections = listOf(CarScreenSectionModel(
+            title = model.title,
+            rows = model.sections.mapIndexed { index, section ->
+                CarScreenRowModel(section.title, emptyList(), section.rows.first().iconResId, targetSection = index)
+            },
+        )))
+    }
+
+    private fun buildTelemetryModel(): CarScreenRenderModel {
         val ctx = AppPreferences.localizedContext(carContext)
-        val info = phoneInfoCache
+        val info = phoneInfoCache?.takeIf { SystemClock.elapsedRealtime() - phoneInfoUpdatedAtMs <= PHONE_DATA_MAX_AGE_MS }
         val missing = "-"
         val unavailable = DeviceInfoUiShared.valueNotAvailableLabel(ctx)
         fun stable(value: String?): String = value
@@ -191,8 +229,10 @@ class DeviceInfoScreen(carContext: CarContext) : Screen(carContext) {
             DeviceInfoUiShared.Row.HEALTH -> row(DeviceInfoUiShared.rowTitle(ctx, key), info?.let { DeviceInfoUiShared.healthLabel(ctx, it.health) }, info?.let { DeviceInfoUiShared.healthIconRes(it.health) } ?: R.drawable.ic_row_unknown)
             DeviceInfoUiShared.Row.TEMPERATURE -> row(DeviceInfoUiShared.rowTitle(ctx, key), info?.let { DeviceInfoUiShared.temperatureText(ctx, it.batteryTemperatureCelsius) }, info?.let { DeviceInfoUiShared.temperatureIconRes(it.batteryTemperatureCelsius) } ?: R.drawable.ic_row_unknown)
             DeviceInfoUiShared.Row.CURRENT -> row(DeviceInfoUiShared.rowTitle(ctx, key), info?.let { DeviceInfoUiShared.currentText(it.currentNowMicroA) }, R.drawable.ic_row_current)
-            DeviceInfoUiShared.Row.POWER -> row(DeviceInfoUiShared.rowTitle(ctx, key), info?.let { DeviceInfoUiShared.instantPowerText(it.batteryVoltageV, it.currentNowMicroA) }, R.drawable.ic_row_current)
+            DeviceInfoUiShared.Row.POWER -> row(DeviceInfoUiShared.rowTitle(ctx, key), info?.let { DeviceInfoUiShared.instantPowerText(it.batteryVoltageV, it.currentNowMicroA) }, R.drawable.ic_row_power)
             DeviceInfoUiShared.Row.RAM -> row(DeviceInfoUiShared.rowTitle(ctx, key), info?.ramSummary, R.drawable.ic_row_memory)
+            DeviceInfoUiShared.Row.CONNECTION -> row(DeviceInfoUiShared.rowTitle(ctx, key), info?.let { DeviceInfoUiShared.connectionLabel(ctx, it.connectionType) }, info?.let { DeviceInfoUiShared.connectionIconRes(it.connectionType) } ?: R.drawable.ic_row_unknown)
+            DeviceInfoUiShared.Row.INTERNET_VALIDATED -> row(DeviceInfoUiShared.rowTitle(ctx, key), info?.let { DeviceInfoUiShared.internetValidatedDisplay(ctx, it.internetValidated, it.connectionType) }, info?.let { DeviceInfoUiShared.connectionIconRes(it.connectionType) } ?: R.drawable.ic_row_unknown)
             else -> row(key, missing, R.drawable.ic_row_unknown)
         }
 
@@ -203,15 +243,24 @@ class DeviceInfoScreen(carContext: CarContext) : Screen(carContext) {
             )
         }.toMutableList()
 
+        val locations = CarLocationStore.snapshot()
         sections += CarScreenSectionModel(
-            title = DeviceInfoUiShared.sectionTitle(ctx, DeviceInfoUiShared.Section.CONNECTION),
-            rows = listOf(
-                row(DeviceInfoUiShared.rowTitle(ctx, DeviceInfoUiShared.Row.CONNECTION), info?.let { DeviceInfoUiShared.connectionLabel(ctx, it.connectionType) }, info?.let { DeviceInfoUiShared.connectionIconRes(it.connectionType) } ?: R.drawable.ic_row_unknown),
-                row(DeviceInfoUiShared.rowTitle(ctx, DeviceInfoUiShared.Row.INTERNET_VALIDATED), info?.let { DeviceInfoUiShared.internetValidatedDisplay(ctx, it.internetValidated, it.connectionType) }, info?.let { DeviceInfoUiShared.connectionIconRes(it.connectionType) } ?: R.drawable.ic_row_unknown),
-            ),
+            title = ctx.getString(R.string.section_device_location),
+            rows = locationRows(ctx, freshLocation(locations.device), includeGpsDetails = true, missing = missing, unavailable = unavailable),
         )
 
-        val vehicle = VehicleInfoReader.read(ctx)
+        val hardware = VehicleInfoStore.snapshot()
+        val now = SystemClock.elapsedRealtime()
+        val speedFresh = CarScreenRefresh.isFresh(now, hardware.speedUpdatedAtMs, LOCATION_MAX_AGE_MS)
+        val energyFresh = CarScreenRefresh.isFresh(now, hardware.energyUpdatedAtMs, ENERGY_MAX_AGE_MS)
+        val vehicle = VehicleInfoReader.read(ctx, hardware.copy(
+            speedDisplayMps = hardware.speedDisplayMps.takeIf { speedFresh },
+            speedRawMps = hardware.speedRawMps.takeIf { speedFresh },
+            fuelVolumePercent = hardware.fuelVolumePercent.takeIf { energyFresh },
+            evBatteryPercent = hardware.evBatteryPercent.takeIf { energyFresh },
+            fuelLevelLow = hardware.fuelLevelLow.takeIf { energyFresh },
+            rangeRemainingMeters = hardware.rangeRemainingMeters.takeIf { energyFresh },
+        ))
         val identity = listOf(vehicle.make, vehicle.model, vehicle.year)
             .map(::stable)
             .filterNot { it == missing }
@@ -219,37 +268,59 @@ class DeviceInfoScreen(carContext: CarContext) : Screen(carContext) {
             .ifBlank { missing }
         sections += CarScreenSectionModel(
             title = ctx.getString(R.string.section_vehicle),
-            rows = listOf(
-                row(ctx.getString(R.string.row_vehicle_identity), identity, R.drawable.ic_row_vehicle_car),
-                row(ctx.getString(R.string.row_vehicle_speed), vehicle.speedDisplay, R.drawable.ic_row_speed),
-                row(ctx.getString(R.string.row_vehicle_speed_raw), vehicle.speedRaw, R.drawable.ic_row_speed),
-                row(ctx.getString(R.string.row_vehicle_fuel_level), VehicleInfoFormats.fuelDisplay(ctx, vehicle.fuelLevel, vehicle.fuelTypes).carLines(), R.drawable.ic_row_vehicle_fuel),
-                row(ctx.getString(R.string.row_vehicle_ev_battery), VehicleInfoFormats.evBatteryDisplay(ctx, vehicle.evBattery, vehicle.evConnectors).carLines(), R.drawable.ic_row_vehicle_ev_battery),
-                row(ctx.getString(R.string.row_vehicle_range), vehicle.rangeRemaining, R.drawable.ic_row_vehicle_route),
-                row(ctx.getString(R.string.row_vehicle_odometer), vehicle.odometer, R.drawable.ic_row_vehicle_route),
-            ),
+            rows = buildList {
+                add(row(ctx.getString(R.string.row_vehicle_speed), vehicle.speedDisplay, R.drawable.ic_row_speed))
+                add(row(ctx.getString(R.string.row_vehicle_range), vehicle.rangeRemaining, R.drawable.ic_row_vehicle_route))
+                add(row(ctx.getString(R.string.row_vehicle_fuel_level), VehicleInfoFormats.fuelDisplay(ctx, vehicle.fuelLevel, vehicle.fuelTypes).carLines(), R.drawable.ic_row_vehicle_fuel))
+                add(row(ctx.getString(R.string.row_vehicle_ev_battery), VehicleInfoFormats.evBatteryDisplay(ctx, vehicle.evBattery, vehicle.evConnectors).carLines(), R.drawable.ic_row_vehicle_ev_battery))
+                add(row(ctx.getString(R.string.row_vehicle_odometer), vehicle.odometer, R.drawable.ic_row_vehicle_route))
+                add(row(ctx.getString(R.string.row_vehicle_identity), identity, R.drawable.ic_row_vehicle_car))
+                add(row(ctx.getString(R.string.row_vehicle_speed_raw), vehicle.speedRaw, R.drawable.ic_row_speed))
+            },
         )
-
-        val locations = CarLocationStore.snapshot()
+        val vehicleLocation = freshLocation(locations.vehicle)
         sections += CarScreenSectionModel(
             title = ctx.getString(R.string.section_vehicle_location),
-            rows = locationRows(ctx, locations.vehicle, includeGpsDetails = false, missing = missing, unavailable = unavailable),
-        )
-        sections += CarScreenSectionModel(
-            title = ctx.getString(R.string.section_device_location),
-            rows = locationRows(ctx, locations.device, includeGpsDetails = true, missing = missing, unavailable = unavailable),
+            rows = locationRows(ctx, vehicleLocation, includeGpsDetails = false, missing = missing, unavailable = unavailable),
         )
         return CarScreenRenderModel(ctx.getString(R.string.app_name), sections)
     }
 
-    private fun readPhoneTelemetry(): DeviceInfo {
-        DeviceInfoProvider.get(appCtx, DeviceInfoProvider.GetOptions.CarTelemetry)
-        return DeviceInfoProvider.get(appCtx, DeviceInfoProvider.GetOptions.Network)
+    private fun freshLocation(location: Location?): Location? =
+        location?.takeIf { CarLocationStore.ageMs(it) <= LOCATION_MAX_AGE_MS }
+
+    private fun hostRowLimit(): Int = runCatching {
+        carContext.getCarService(ConstraintManager::class.java)
+            .getContentLimit(ConstraintManager.CONTENT_LIMIT_TYPE_LIST)
+    }.getOrElse {
+        Log.w("DeviceInfoScreen", "Unable to read host list limit", it)
+        6
+    }.coerceAtLeast(1)
+
+    private fun pageCount(model: CarScreenRenderModel): Int =
+        CarScreenContentLimiter.pageCount(model, hostRowLimit())
+
+    private fun limitToHostCapacity(model: CarScreenRenderModel): CarScreenRenderModel =
+        CarScreenContentLimiter.page(model, hostRowLimit(), pageIndex)
+
+    private fun nextPageAction(): Action = Action.Builder()
+        .setIcon(icon(R.drawable.ic_car_next))
+        .setTitle(AppPreferences.localizedContext(carContext).getString(R.string.car_next))
+        .setOnClickListener {
+            screenManager.push(DeviceInfoScreen(carContext, sectionIndex, pageIndex + 1))
+        }.build()
+
+    private fun readPhoneTelemetry(): DeviceInfo =
+        DeviceInfoProvider.get(AppPreferences.localizedContext(appCtx), DeviceInfoProvider.GetOptions.CarTelemetry)
+
+    private fun showRefreshMessage(messageRes: Int) {
+        CarToast.makeText(carContext, AppPreferences.localizedContext(carContext).getString(messageRes), CarToast.LENGTH_SHORT).show()
     }
 
     /** Serializes provider reads off-main and rejects results from a stopped lifecycle generation. */
     private fun requestPhoneTelemetryRefresh(force: Boolean = false) {
         if (!screenStarted) return
+        if (force) showRefreshMessage(R.string.car_refreshing)
         if (telemetryReadInFlight) {
             // A manual tap promotes the current read instead of starting a second refresh.
             forceInFlightRefresh = forceInFlightRefresh || force
@@ -259,14 +330,19 @@ class DeviceInfoScreen(carContext: CarContext) : Screen(carContext) {
         forceInFlightRefresh = force
         val generation = lifecycleGeneration
         telemetryExecutor.execute {
-            val result = runCatching(::readPhoneTelemetry).getOrNull()
+            val result = runCatching(::readPhoneTelemetry)
+            result.exceptionOrNull()?.let { Log.w("DeviceInfoScreen", "Phone telemetry refresh failed", it) }
             mainExecutor.execute {
                 telemetryReadInFlight = false
                 val validResult = screenStarted && lifecycleGeneration == generation
                 val applyForce = forceInFlightRefresh
                 forceInFlightRefresh = false
                 if (validResult) {
-                    if (result != null) phoneInfoCache = result
+                    result.getOrNull()?.let {
+                        phoneInfoCache = it
+                        phoneInfoUpdatedAtMs = SystemClock.elapsedRealtime()
+                    }
+                    if (applyForce) showRefreshMessage(if (result.isSuccess) R.string.car_refresh_complete else R.string.car_refresh_failed)
                     markRefreshDirty(force = applyForce)
                 }
                 // If the screen restarted while the old generation was reading, fetch fresh data.
@@ -300,10 +376,18 @@ class DeviceInfoScreen(carContext: CarContext) : Screen(carContext) {
                 add(row(R.string.row_location_gps_speed_accuracy, speedAccuracy, R.drawable.ic_row_speed))
                 val bearingAccuracy = location?.bearingAccuracyDegrees?.takeIf { location.hasBearingAccuracy() }?.let { ctx.getString(R.string.location_bearing_accuracy_format, it) }
                 add(row(R.string.row_location_gps_bearing_accuracy, bearingAccuracy, R.drawable.ic_row_location_bearing))
-                val gnss = GnssInfoStore.snapshot()
-                val satellites = if (gnss.satellitesUsedInFix != null && gnss.satellitesVisible != null) ctx.getString(R.string.location_gnss_satellites_format, gnss.satellitesUsedInFix, gnss.satellitesVisible) else null
-                add(row(R.string.row_location_gnss_satellites, satellites, R.drawable.ic_row_location))
-                add(row(R.string.row_location_gnss_frequency_bands, gnss.frequencyBands.takeIf { it.isNotEmpty() }?.let(DeviceInfoUiShared::joinList), R.drawable.ic_row_location))
+                val gnss = CarGnssInfoStore.snapshot()
+                val satellites = if (gnss.satellitesUsedInFix != null && gnss.satellitesVisible != null) {
+                    LocationInfoFormats.satellitesDisplay(
+                        ctx,
+                        gnss.satellitesUsedInFix,
+                        gnss.satellitesVisible,
+                    )
+                } else {
+                    null
+                }
+                add(row(R.string.row_location_gnss_satellites, satellites, R.drawable.ic_row_satellite))
+                add(row(R.string.row_location_gnss_frequency_bands, gnss.frequencyBands.takeIf { it.isNotEmpty() }?.let(DeviceInfoUiShared::joinList), R.drawable.ic_row_satellite))
             }
         }
     }
@@ -316,6 +400,9 @@ class DeviceInfoScreen(carContext: CarContext) : Screen(carContext) {
     }
 
     companion object {
+        private const val LOCATION_MAX_AGE_MS = 15_000L
+        private const val ENERGY_MAX_AGE_MS = 60_000L
+        private const val PHONE_DATA_MAX_AGE_MS = 30_000L
         private const val CAR_MIN_INVALIDATE_INTERVAL_MS = 2_000L
         private const val MAX_CAR_ROW_TEXT_LINES = 2
     }

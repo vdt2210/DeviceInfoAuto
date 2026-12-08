@@ -8,6 +8,9 @@ import java.util.Locale
 object SensorRowFormat {
 
     private const val EM_DASH = "—"
+    // Sensor type IDs are part of the platform wire contract. Querying an unsupported type is
+    // safe (SensorManager returns null), while referencing the newer SDK field triggers InlinedApi.
+    private const val TYPE_HINGE_ANGLE = 36
 
     fun rowKeyForSensorType(type: Int): String? = when (type) {
         Sensor.TYPE_ACCELEROMETER -> DeviceInfoUiShared.Row.SENSOR_ACCELEROMETER
@@ -18,7 +21,7 @@ object SensorRowFormat {
         Sensor.TYPE_RELATIVE_HUMIDITY -> DeviceInfoUiShared.Row.SENSOR_HUMIDITY
         Sensor.TYPE_AMBIENT_TEMPERATURE -> DeviceInfoUiShared.Row.SENSOR_AMBIENT_TEMPERATURE
         Sensor.TYPE_PROXIMITY -> DeviceInfoUiShared.Row.SENSOR_PROXIMITY
-        Sensor.TYPE_HINGE_ANGLE -> DeviceInfoUiShared.Row.SENSOR_HINGE_ANGLE
+        TYPE_HINGE_ANGLE -> DeviceInfoUiShared.Row.SENSOR_HINGE_ANGLE
         else -> null
     }
 
@@ -31,7 +34,7 @@ object SensorRowFormat {
         DeviceInfoUiShared.Row.SENSOR_HUMIDITY -> Sensor.TYPE_RELATIVE_HUMIDITY
         DeviceInfoUiShared.Row.SENSOR_AMBIENT_TEMPERATURE -> Sensor.TYPE_AMBIENT_TEMPERATURE
         DeviceInfoUiShared.Row.SENSOR_PROXIMITY -> Sensor.TYPE_PROXIMITY
-        DeviceInfoUiShared.Row.SENSOR_HINGE_ANGLE -> Sensor.TYPE_HINGE_ANGLE
+        DeviceInfoUiShared.Row.SENSOR_HINGE_ANGLE -> TYPE_HINGE_ANGLE
         else -> null
     }
 
@@ -48,7 +51,7 @@ object SensorRowFormat {
             MeasurementUnits.temperature(ctx, v[0])
         }
         Sensor.TYPE_PROXIMITY -> formatProximity(v, sensor, context)
-        Sensor.TYPE_HINGE_ANGLE -> if (v.isEmpty()) EM_DASH else String.format(Locale.US, "%.1f°", v[0])
+        TYPE_HINGE_ANGLE -> if (v.isEmpty()) EM_DASH else String.format(Locale.US, "%.1f°", v[0])
         else -> context?.notAvailableText() ?: EM_DASH
     }
 
@@ -82,7 +85,7 @@ object SensorRowFormat {
         Sensor.TYPE_PRESSURE,
         Sensor.TYPE_RELATIVE_HUMIDITY,
         Sensor.TYPE_AMBIENT_TEMPERATURE,
-        Sensor.TYPE_HINGE_ANGLE,
+        TYPE_HINGE_ANGLE,
     )
 }
 

@@ -273,7 +273,7 @@ object DeviceInfoUiShared {
             Section.WIRELESS -> R.drawable.ic_row_wifi
             Section.DEVICE -> R.drawable.ic_row_android
             Section.PROCESSOR -> R.drawable.ic_row_memory
-            Section.HARDWARE -> R.drawable.ic_row_camera
+            Section.HARDWARE -> R.drawable.ic_row_hardware
             Section.SENSORS -> R.drawable.ic_row_sensor
             Section.LOCATION -> R.drawable.ic_row_location
             Section.VEHICLE -> R.drawable.ic_row_vehicle_car
@@ -338,6 +338,7 @@ object DeviceInfoUiShared {
             -> R.drawable.ic_row_location_fix_age
             Row.LOCATION_GNSS_SATELLITES,
             Row.LOCATION_GNSS_FREQUENCY_BANDS,
+            -> R.drawable.ic_row_satellite
             Row.LOCATION_GPS_VERTICAL_ACCURACY,
             Row.LOCATION_GPS_SPEED_ACCURACY,
             Row.LOCATION_GPS_BEARING_ACCURACY,

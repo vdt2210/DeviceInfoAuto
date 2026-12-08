@@ -10,6 +10,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.wifi.ScanResult
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.telephony.CellInfoNr
@@ -319,6 +320,7 @@ object DeviceInfoProvider {
     @Volatile private var cachedBatteryExtras: CachedBatteryExtras? = null
 
     @Volatile private var cachedSnapshot: DeviceInfo? = null
+    @Volatile private var locationSnapshotAllowed = false
 
     /** Call after install/update so camera/hardware rows refresh on next [get]. */
     @Synchronized
@@ -347,6 +349,35 @@ object DeviceInfoProvider {
         cachedSnapshot = info
         return info
     }
+
+    @Synchronized
+    fun clearLocationSnapshot() {
+        locationSnapshotAllowed = false
+        cachedSnapshot = cachedSnapshot?.withoutLocationData()
+    }
+
+    @Synchronized
+    fun enableLocationSnapshot() {
+        locationSnapshotAllowed = true
+    }
+
+    internal fun LocationTabSnapshot.withoutLocationData(): LocationTabSnapshot = copy(
+            deviceHeadingDegrees = null,
+            hasDeviceHeading = false,
+            deviceHeadingAccuracy = null,
+            deviceHeadingSource = null,
+            gnss = GnssInfoSnapshot(),
+            googlePlayServicesLocationStatus = GooglePlayServicesLocationStatus.WAITING,
+            googlePlayServicesFix = LocationFixSnapshot(),
+            gpsFix = LocationFixSnapshot(),
+            networkFix = LocationFixSnapshot(),
+    )
+
+    internal fun DeviceInfo.withoutLocationData(): DeviceInfo =
+        copy(locationTab = locationTab.withoutLocationData())
+
+    private fun privacySafeLocation(tab: LocationTabSnapshot): LocationTabSnapshot =
+        if (locationSnapshotAllowed) tab else tab.withoutLocationData()
 
     private fun cachedGpuRenderer(): String =
         cachedGpuRenderer ?: readGpuRenderer().also { cachedGpuRenderer = it }
@@ -533,13 +564,11 @@ object DeviceInfoProvider {
 
     private fun resolveUserDeviceName(context: Context): String {
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
-                val fromGlobal = Settings.Global.getString(
-                    context.contentResolver,
-                    Settings.Global.DEVICE_NAME
-                )?.trim()?.takeIf { it.isNotEmpty() }
-                if (fromGlobal != null) return fromGlobal
-            }
+            val fromGlobal = Settings.Global.getString(
+                context.contentResolver,
+                Settings.Global.DEVICE_NAME
+            )?.trim()?.takeIf { it.isNotEmpty() }
+            if (fromGlobal != null) return fromGlobal
         } catch (_: Exception) { }
         try {
             val fromSystem = Settings.System.getString(context.contentResolver, "device_name")
@@ -609,7 +638,7 @@ object DeviceInfoProvider {
         ) ?: return base
         val slice = parseBatteryIntent(intent)
         val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
-        val chargeCounterMicroAh = if (bm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+        val chargeCounterMicroAh = if (bm != null) {
             bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
         } else {
             0L
@@ -769,7 +798,7 @@ object DeviceInfoProvider {
 
         val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
         val currentNowMicroA = readCurrentNowMicroA(bm, batteryIntent)
-        val chargeCounterMicroAh = if (bm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+        val chargeCounterMicroAh = if (bm != null) {
             bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
         } else 0L
 
@@ -854,7 +883,7 @@ object DeviceInfoProvider {
         val thermalSummary = resolveThermalSummary(context, staticHw.thermal, refresh = true)
         val hw = staticHw.copy(thermal = thermalSummary)
         val vehicleTab = VehicleInfoReader.read(context)
-        val locationTab = LocationInfoReader.read(context)
+        val locationTab = privacySafeLocation(LocationInfoReader.read(context))
 
         return cache(DeviceInfo(
             batteryLevel = batteryPct,
@@ -1106,10 +1135,10 @@ object DeviceInfoProvider {
     @Synchronized
     fun refreshLocation(context: Context): DeviceInfo {
         val base = cachedSnapshot ?: return buildFull(context)
-        val tab = LocationInfoReader.read(context)
+        val tab = privacySafeLocation(LocationInfoReader.read(context))
         if (!tab.motionRowsVisible) {
             LocationInfoStore.clearMotion()
-            return cache(base.copy(locationTab = LocationInfoReader.read(context)))
+            return cache(base.copy(locationTab = privacySafeLocation(LocationInfoReader.read(context))))
         }
         return cache(base.copy(locationTab = tab))
     }
@@ -1125,16 +1154,26 @@ object DeviceInfoProvider {
     private fun refreshCarTelemetry(context: Context): DeviceInfo {
         refreshBatteryBroadcast(context, null)
         val battery = refreshBatteryPoll(context)
-        val stat = StatFs(Environment.getDataDirectory().path)
-        val totalGB = stat.totalBytes / (1024.0 * 1024.0 * 1024.0)
-        val freeGB = stat.availableBytes / (1024.0 * 1024.0 * 1024.0)
         val memInfo = ActivityManager.MemoryInfo()
         (context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.getMemoryInfo(memInfo)
         val ramTotalGB = memInfo.totalMem / (1024.0 * 1024.0 * 1024.0)
         val ramAvailGB = memInfo.availMem / (1024.0 * 1024.0 * 1024.0)
+        // AA only displays connection type and validation; skip Wi-Fi/SIM/Bluetooth details.
+        val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val capabilities = connectivity?.activeNetwork?.let(connectivity::getNetworkCapabilities)
+        val connectionType = when {
+            capabilities == null -> "Offline"
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Cellular"
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH) -> "Bluetooth"
+            else -> "Online"
+        }
         return cache(
             battery.copy(
                 ramSummary = formatFreeOf(context, ramAvailGB, ramTotalGB),
+                connectionType = connectionType,
+                internetValidated = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) ?: false,
             ),
         )
     }
@@ -1584,27 +1623,6 @@ object DeviceInfoProvider {
         )
     }
 
-    /** Typical phone batteries are ≥ ~1000 mAh; reject HAL noise that formats as 0 mAh. */
-    private const val MIN_PLAUSIBLE_CAPACITY_MICRO_AH = 100_000L
-
-    private fun isPlausibleBatteryCapacityMicroAh(microAh: Long): Boolean =
-        microAh in MIN_PLAUSIBLE_CAPACITY_MICRO_AH..100_000_000L
-
-    /** Many HALs return mAh (e.g. 4500) instead of µAh (4_500_000). */
-    private fun normalizeCapacityToMicroAh(raw: Long): Long? {
-        if (raw <= 0L) return null
-        val candidates = buildList {
-            add(raw)
-            if (raw in 100L..100_000L) add(raw * 1_000L)
-            if (raw > 100_000_000L) add(raw / 1_000L)
-            if (raw > 100_000_000_000L) add(raw / 1_000_000L)
-        }
-        for (microAh in candidates) {
-            if (isPlausibleBatteryCapacityMicroAh(microAh)) return microAh
-        }
-        return null
-    }
-
     private fun readBatteryDesignCapacityMicroAh(
         context: Context,
         bm: BatteryManager?,
@@ -1739,7 +1757,11 @@ object DeviceInfoProvider {
         return null
     }
 
-    /** AOSP [com.android.internal.os.PowerProfile#getBatteryCapacity] in mAh — works on many retail devices. */
+    /**
+     * Best-effort OEM fallback for design capacity. Reflection failures return null so callers
+     * continue to the public battery-intent fallback instead of depending on this private API.
+     */
+    @SuppressLint("PrivateApi")
     private fun readDesignCapacityFromPowerProfile(context: Context): Long? {
         return try {
             val clazz = Class.forName("com.android.internal.os.PowerProfile")
@@ -1747,10 +1769,10 @@ object DeviceInfoProvider {
                 .newInstance(context.applicationContext)
             val mAh = clazz.getMethod("getBatteryCapacity").invoke(instance)
             when (mAh) {
-                is Double -> normalizeCapacityToMicroAh(kotlin.math.round(mAh).toLong())
-                is Float -> normalizeCapacityToMicroAh(kotlin.math.round(mAh.toDouble()).toLong())
-                is Int -> normalizeCapacityToMicroAh(mAh.toLong())
-                is Long -> normalizeCapacityToMicroAh(mAh)
+                is Double -> BatteryTelemetryParser.normalizeCapacityToMicroAh(kotlin.math.round(mAh).toLong())
+                is Float -> BatteryTelemetryParser.normalizeCapacityToMicroAh(kotlin.math.round(mAh.toDouble()).toLong())
+                is Int -> BatteryTelemetryParser.normalizeCapacityToMicroAh(mAh.toLong())
+                is Long -> BatteryTelemetryParser.normalizeCapacityToMicroAh(mAh)
                 else -> null
             }
         } catch (_: Exception) {
@@ -1787,20 +1809,11 @@ object DeviceInfoProvider {
         if (!intent.hasExtra(key)) return null
         val asLong = intent.getLongExtra(key, Long.MIN_VALUE)
         if (asLong != Long.MIN_VALUE && asLong > 0L) {
-            normalizeCapacityToMicroAh(asLong)?.let { return it }
+            BatteryTelemetryParser.normalizeCapacityToMicroAh(asLong)?.let { return it }
         }
         val asInt = intent.getIntExtra(key, Int.MIN_VALUE)
         if (asInt != Int.MIN_VALUE && asInt > 0) {
-            normalizeCapacityToMicroAh(asInt.toLong())?.let { return it }
-        }
-        return null
-    }
-
-    private fun parseCapacityMicroAhFromSysfs(text: String): Long? {
-        val trimmed = text.trim()
-        trimmed.toLongOrNull()?.let { return normalizeCapacityToMicroAh(it) }
-        trimmed.toDoubleOrNull()?.let { d ->
-            if (d > 0) return normalizeCapacityToMicroAh(kotlin.math.round(d).toLong())
+            BatteryTelemetryParser.normalizeCapacityToMicroAh(asInt.toLong())?.let { return it }
         }
         return null
     }
@@ -1809,7 +1822,7 @@ object DeviceInfoProvider {
         return try {
             val f = File(path)
             if (!f.exists() || !f.canRead()) return null
-            parseCapacityMicroAhFromSysfs(f.readText())
+            BatteryTelemetryParser.parseCapacityMicroAh(f.readText())
         } catch (_: Exception) {
             null
         }
@@ -1894,13 +1907,11 @@ object DeviceInfoProvider {
     private fun readBatteryLongProperty(bm: BatteryManager, property: Int): Long? {
         val longV = runCatching { bm.getLongProperty(property) }.getOrDefault(Long.MIN_VALUE)
         if (longV != Long.MIN_VALUE && longV > 0L) {
-            normalizeCapacityToMicroAh(longV)?.let { return it }
+            BatteryTelemetryParser.normalizeCapacityToMicroAh(longV)?.let { return it }
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            val intV = runCatching { bm.getIntProperty(property) }.getOrDefault(Int.MIN_VALUE)
-            if (intV != Int.MIN_VALUE && intV > 0) {
-                normalizeCapacityToMicroAh(intV.toLong())?.let { return it }
-            }
+        val intV = runCatching { bm.getIntProperty(property) }.getOrDefault(Int.MIN_VALUE)
+        if (intV != Int.MIN_VALUE && intV > 0) {
+            BatteryTelemetryParser.normalizeCapacityToMicroAh(intV.toLong())?.let { return it }
         }
         return null
     }
@@ -1913,7 +1924,7 @@ object DeviceInfoProvider {
         if (status == BatteryManager.BATTERY_STATUS_FULL) return null
         if (status != BatteryManager.BATTERY_STATUS_CHARGING || plugged == 0) return null
 
-        if (bm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        if (bm != null) {
             val apiMs = runCatching { bm.computeChargeTimeRemaining() }.getOrDefault(-1L)
             if (apiMs > 0L) return apiMs
         }
@@ -2016,7 +2027,7 @@ object DeviceInfoProvider {
             "${simSlotLabel(sub.simSlotIndex)}: ${if (iso.isNotEmpty()) iso else "—"}"
         }
         val types = subs.joinToString("\n") { sub ->
-            val kind = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && sub.isEmbedded) {
+            val kind = if (sub.isEmbedded) {
                 "eSIM"
             } else {
                 "Physical"
@@ -2079,12 +2090,7 @@ object DeviceInfoProvider {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             resolveCellularNetworkLabelFromDisplayInfo(dataTm)?.let { return it }
         }
-        val rawType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            dataTm.dataNetworkType
-        } else {
-            @Suppress("DEPRECATION")
-            dataTm.networkType
-        }
+        val rawType = dataTm.dataNetworkType
         if (signalStrengthDeclaresNr(dataTm) ||
             cellInfoDeclaresNr(dataTm) ||
             cellularNetworkDeclaresNr(activeCaps) ||
@@ -2148,7 +2154,6 @@ object DeviceInfoProvider {
     }
 
     private fun cellInfoDeclaresNr(tm: TelephonyManager): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
         return try {
             tm.allCellInfo?.any { cell ->
                 cell is CellInfoNr && cell.isRegistered
@@ -2277,12 +2282,17 @@ object DeviceInfoProvider {
 
     private fun formatWifiStandard(wifiInfo: WifiInfo): String? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
-        return when (wifiInfo.wifiStandard) {
-            7 -> "Wi‑Fi 7" // WifiInfo.WIFI_STANDARD_11BE (API 33+)
-            6 -> "Wi‑Fi 6" // WIFI_STANDARD_11AX
-            5 -> "Wi‑Fi 5" // WIFI_STANDARD_11AC
-            4 -> "Wi‑Fi 4" // WIFI_STANDARD_11N
-            1 -> "Legacy" // WIFI_STANDARD_LEGACY
+        val standard = wifiInfo.wifiStandard
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            standard == ScanResult.WIFI_STANDARD_11BE
+        ) {
+            return "Wi‑Fi 7"
+        }
+        return when (standard) {
+            ScanResult.WIFI_STANDARD_11AX -> "Wi‑Fi 6"
+            ScanResult.WIFI_STANDARD_11AC -> "Wi‑Fi 5"
+            ScanResult.WIFI_STANDARD_11N -> "Wi‑Fi 4"
+            ScanResult.WIFI_STANDARD_LEGACY -> "Legacy"
             else -> null
         }
     }
@@ -2461,12 +2471,6 @@ object DeviceInfoProvider {
         return null
     }
 
-    private fun parseCycleCountText(text: String): Int? {
-        val v = text.trim().toLongOrNull() ?: return null
-        if (v < 0L || v > 1_000_000L) return null
-        return v.toInt()
-    }
-
     private fun readCycleCountFromSysfs(): Int? {
         val direct = listOf(
             "/sys/class/power_supply/battery/cycle_count",
@@ -2479,7 +2483,7 @@ object DeviceInfoProvider {
             try {
                 val f = File(path)
                 if (!f.exists() || !f.canRead()) continue
-                parseCycleCountText(f.readText())?.let { return it }
+                BatteryTelemetryParser.parseCycleCount(f.readText())?.let { return it }
             } catch (_: Exception) { }
         }
         try {
@@ -2490,7 +2494,7 @@ object DeviceInfoProvider {
                     try {
                         val f = File(child, name)
                         if (!f.exists() || !f.canRead()) continue
-                        parseCycleCountText(f.readText())?.let { return it }
+                        BatteryTelemetryParser.parseCycleCount(f.readText())?.let { return it }
                     } catch (_: Exception) { }
                 }
             }
@@ -2591,9 +2595,9 @@ object DeviceInfoProvider {
     private fun formatCpuMinMaxGhz(minKHz: Long?, maxKHz: Long?): String =
         when {
             minKHz != null && maxKHz != null ->
-                String.format("%.2f - %.2f GHz", minKHz / 1_000_000.0, maxKHz / 1_000_000.0)
-            maxKHz != null -> String.format("%.2f GHz (max)", maxKHz / 1_000_000.0)
-            minKHz != null -> String.format("%.2f GHz (min)", minKHz / 1_000_000.0)
+                String.format(Locale.getDefault(), "%.2f - %.2f GHz", minKHz / 1_000_000.0, maxKHz / 1_000_000.0)
+            maxKHz != null -> String.format(Locale.getDefault(), "%.2f GHz (max)", maxKHz / 1_000_000.0)
+            minKHz != null -> String.format(Locale.getDefault(), "%.2f GHz (min)", minKHz / 1_000_000.0)
             else -> "—"
     }
 
@@ -2626,7 +2630,7 @@ object DeviceInfoProvider {
                     .firstOrNull { path -> File(path).exists() }
                     ?.let { path -> File(path).readText().trim().toLongOrNull() }
                 if (kHz != null && kHz > 0) {
-                    return String.format("%.2f GHz", kHz / 1_000_000.0)
+                    return String.format(Locale.getDefault(), "%.2f GHz", kHz / 1_000_000.0)
                 }
             }
             "—"
@@ -2820,20 +2824,16 @@ object DeviceInfoProvider {
 
     private fun formatSupportedRefreshRates(display: Display?): String {
         if (display == null) return "—"
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val rates = display.supportedModes
-                .map { it.refreshRate }
-                .filter { it > 0f }
-                .map { round(it * 100f) / 100f }
-                .distinct()
-                .sorted()
-            if (rates.isEmpty()) return "—"
-            return DeviceInfoUiShared.joinList(rates.map { hz ->
-                formatRefreshRateHz(hz)
-            })
-        }
-        val r = display.refreshRate
-        return if (r > 0f) formatRefreshRateHz(round(r * 100f) / 100f) else "—"
+        val rates = display.supportedModes
+            .map { it.refreshRate }
+            .filter { it > 0f }
+            .map { round(it * 100f) / 100f }
+            .distinct()
+            .sorted()
+        if (rates.isEmpty()) return "—"
+        return DeviceInfoUiShared.joinList(rates.map { hz ->
+            formatRefreshRateHz(hz)
+        })
     }
 
     private fun formatRefreshRateHz(hz: Float): String =
@@ -2848,7 +2848,8 @@ object DeviceInfoProvider {
             legacySupportedHdrTypes(display)
         }
         val supportedTypes = types
-            .filter { it != HdrCapabilities.HDR_TYPE_INVALID }
+            // Platform HDR type constants are non-negative; -1 is the invalid sentinel.
+            .filter { it >= 0 }
             .distinct()
         if (supportedTypes.isEmpty()) return context.getString(R.string.hdr_yes)
         return DeviceInfoUiShared.joinList(supportedTypes.map { hdrTypeLabel(context, it) })

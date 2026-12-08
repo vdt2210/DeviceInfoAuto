@@ -287,7 +287,7 @@ class SettingsActivity : AppCompatActivity() {
 
         if (item.itemId == R.id.action_save) {
 
-            persistAndRecreate()
+            persistSettings()
 
             return true
 
@@ -343,20 +343,19 @@ class SettingsActivity : AppCompatActivity() {
 
 
 
-    private fun persistAndRecreate() {
+    private fun persistSettings() {
 
-        prefs.setLanguageTag(languageTags[spinner.selectedItemPosition])
-
-        prefs.setThemeMode(themeModeFromCheckedId(themeGroup.checkedRadioButtonId))
-
-        prefs.setUnitMode(unitModeFromCheckedId(unitsGroup.checkedRadioButtonId))
+        prefs.persistSettings(
+            languageTag = languageTags[spinner.selectedItemPosition],
+            themeMode = themeModeFromCheckedId(themeGroup.checkedRadioButtonId),
+            unitMode = unitModeFromCheckedId(unitsGroup.checkedRadioButtonId),
+        )
 
         setResult(RESULT_OK)
-        findViewById<View>(R.id.root).post {
-
-            if (!isFinishing && !isDestroyed) recreate()
-
-        }
+        bindUiFromPrefs()
+        suppressChanges = false
+        updateDirtyUi()
+        prefs.applyToDelegate()
 
     }
 
@@ -434,13 +433,16 @@ class SettingsActivity : AppCompatActivity() {
 
             .setPositiveButton(R.string.settings_reset_confirm_yes) { _, _ ->
 
-                prefs.resetToDefaults()
-
-                findViewById<View>(R.id.root).post {
-
-                    if (!isFinishing && !isDestroyed) recreate()
-
-                }
+                prefs.persistSettings(
+                    languageTag = "",
+                    themeMode = AppPreferences.ThemeMode.SYSTEM,
+                    unitMode = AppPreferences.UnitMode.AUTO,
+                )
+                setResult(RESULT_OK)
+                bindUiFromPrefs()
+                suppressChanges = false
+                updateDirtyUi()
+                prefs.applyToDelegate()
 
             }
 
@@ -503,7 +505,7 @@ class SettingsActivity : AppCompatActivity() {
     private fun errorThemeColor(): Int =
         MaterialColors.getColor(
             this,
-            com.google.android.material.R.attr.colorError,
+            android.R.attr.colorError,
             javaClass.simpleName,
         )
 

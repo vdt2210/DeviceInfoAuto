@@ -127,7 +127,11 @@ object ConnectionInfoReader {
         val attached = usbManager?.deviceList?.size ?: 0
         return if (attached > 0) {
             DeviceInfoUiShared.joinList(
-                parts + context.getString(R.string.hw_usb_devices_attached, attached),
+                parts + context.resources.getQuantityString(
+                    R.plurals.hw_usb_devices_attached,
+                    attached,
+                    attached,
+                ),
             )
         } else {
             DeviceInfoUiShared.joinList(parts)

@@ -95,12 +95,10 @@ object HardwareInfoReader {
 
         for (id in rawIds) {
             val chars = runCatching { cm.getCameraCharacteristics(id) }.getOrNull() ?: continue
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                val physical = chars.physicalCameraIds
-                if (!physical.isNullOrEmpty()) {
-                    logicalToPhysical[id] = physical
-                    allPhysicalChildren.addAll(physical)
-                }
+            val physical = chars.physicalCameraIds
+            if (!physical.isNullOrEmpty()) {
+                logicalToPhysical[id] = physical
+                allPhysicalChildren.addAll(physical)
             }
         }
 
@@ -200,7 +198,6 @@ object HardwareInfoReader {
         runCatching { cm.getCameraCharacteristics(id) }.getOrNull()
 
     private fun findLogicalParent(cm: CameraManager, cameraId: String, rawIds: List<String>): String? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
         for (candidate in rawIds) {
             if (candidate == cameraId) continue
             val physical = openCameraCharacteristics(cm, candidate)
@@ -286,14 +283,10 @@ object HardwareInfoReader {
     private fun collectStreamSizes(map: StreamConfigurationMap, consider: (Size?) -> Unit) {
         for (format in map.outputFormats) {
             map.getOutputSizes(format)?.forEach { consider(it) }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                map.getHighResolutionOutputSizes(format)?.forEach { consider(it) }
-            }
+            map.getHighResolutionOutputSizes(format)?.forEach { consider(it) }
         }
         map.getOutputSizes(SurfaceTexture::class.java)?.forEach { consider(it) }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            map.getHighResolutionOutputSizes(ImageFormat.JPEG)?.forEach { consider(it) }
-        }
+        map.getHighResolutionOutputSizes(ImageFormat.JPEG)?.forEach { consider(it) }
     }
 
     private fun megapixelsFromSize(size: Size): Int {
@@ -330,9 +323,7 @@ object HardwareInfoReader {
             if (pm.hasSystemFeature(PackageManager.FEATURE_FACE)) {
                 add(context.getString(R.string.hw_bio_face))
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                pm.hasSystemFeature(FEATURE_IRIS)
-            ) {
+            if (pm.hasSystemFeature(FEATURE_IRIS)) {
                 add(context.getString(R.string.hw_bio_iris))
             }
         }
@@ -346,11 +337,9 @@ object HardwareInfoReader {
         readSocThermalMaxCelsius()?.let { c ->
             parts.add(MeasurementUnits.encodeTempCelsius(c))
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
-            if (pm != null) {
-                parts.add(thermalStatusLabel(ctx, pm.currentThermalStatus))
-            }
+        val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (pm != null) {
+            parts.add(thermalStatusLabel(ctx, pm.currentThermalStatus))
         }
         return parts.joinToString(DeviceInfoUiShared.COMPOUND_SEP).ifEmpty { "—" }
     }

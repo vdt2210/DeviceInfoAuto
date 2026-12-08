@@ -22,9 +22,23 @@ class SectionRailAdapter(
     }
 
     fun submitSections(keys: List<String>, selected: Int) {
-        sectionKeys = keys.toList()
-        selectedPosition = selected.takeIf { it in sectionKeys.indices } ?: RecyclerView.NO_POSITION
-        notifyDataSetChanged()
+        val updatedKeys = keys.toList()
+        val updatedSelection = selected.takeIf { it in updatedKeys.indices } ?: RecyclerView.NO_POSITION
+        if (sectionKeys == updatedKeys) {
+            val previousSelection = selectedPosition
+            selectedPosition = updatedSelection
+            if (previousSelection != updatedSelection) {
+                if (previousSelection != RecyclerView.NO_POSITION) notifyItemChanged(previousSelection)
+                if (updatedSelection != RecyclerView.NO_POSITION) notifyItemChanged(updatedSelection)
+            }
+            return
+        }
+
+        val previousSize = sectionKeys.size
+        sectionKeys = updatedKeys
+        selectedPosition = updatedSelection
+        if (previousSize > 0) notifyItemRangeRemoved(0, previousSize)
+        if (updatedKeys.isNotEmpty()) notifyItemRangeInserted(0, updatedKeys.size)
     }
 
     fun select(position: Int) {

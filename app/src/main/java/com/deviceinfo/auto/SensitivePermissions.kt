@@ -10,6 +10,10 @@ import androidx.core.content.ContextCompat
 /** Runtime permissions declared in the manifest that the app may request. */
 object SensitivePermissions {
 
+    // Permission strings are stable manifest identifiers; using the literal keeps this helper
+    // loadable on API levels below the SDK constant that introduced it.
+    private const val BLUETOOTH_CONNECT_PERMISSION = "android.permission.BLUETOOTH_CONNECT"
+
     const val CAR_SPEED = "com.google.android.gms.permission.CAR_SPEED"
     const val CAR_FUEL = "com.google.android.gms.permission.CAR_FUEL"
     const val CAR_MILEAGE = "com.google.android.gms.permission.CAR_MILEAGE"
@@ -17,7 +21,7 @@ object SensitivePermissions {
     private val VEHICLE_DATA = listOf(CAR_SPEED, CAR_FUEL, CAR_MILEAGE)
 
     private val PHONE_RUNTIME_BY_MIN_API: List<Pair<String, Int>> = listOf(
-        Manifest.permission.BLUETOOTH_CONNECT to Build.VERSION_CODES.S,
+        BLUETOOTH_CONNECT_PERMISSION to Build.VERSION_CODES.S,
         Manifest.permission.READ_PHONE_STATE to Build.VERSION_CODES.M,
     )
 
@@ -25,8 +29,11 @@ object SensitivePermissions {
         filterDeclaredByApi(context, PHONE_RUNTIME_BY_MIN_API)
 
     fun locationRequired(context: Context): List<String> =
-        listOf(Manifest.permission.ACCESS_FINE_LOCATION)
-            .filter { it in declaredPermissions(context) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M }
+        listOf(
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+        )
+            .filter { it in declaredPermissions(context) }
 
     fun vehicleRequired(context: Context): List<String> =
         VEHICLE_DATA.filter { it in declaredPermissions(context) }
@@ -59,7 +66,7 @@ object SensitivePermissions {
     fun label(context: Context, permission: String): String = when (permission) {
         Manifest.permission.READ_PHONE_STATE ->
             context.getString(R.string.permission_label_phone_state)
-        Manifest.permission.BLUETOOTH_CONNECT ->
+        BLUETOOTH_CONNECT_PERMISSION ->
             context.getString(R.string.permission_label_bluetooth_connect)
         Manifest.permission.ACCESS_FINE_LOCATION,
         Manifest.permission.ACCESS_COARSE_LOCATION,

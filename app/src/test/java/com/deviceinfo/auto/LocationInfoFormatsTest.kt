@@ -73,4 +73,10 @@ class LocationInfoFormatsTest {
             LocationInfoFormats.providerLabel(context, "fused"),
         )
     }
+
+    @Test
+    fun satellitesDisplay_formatsSingularAndPluralQuantities() {
+        assertEquals("1 used / 1 visible", LocationInfoFormats.satellitesDisplay(context, 1, 1))
+        assertEquals("2 used / 3 visible", LocationInfoFormats.satellitesDisplay(context, 2, 3))
+    }
 }

@@ -44,6 +44,21 @@ class MeasurementUnitsTest {
     }
 
     @Test
+    fun reverseSpeed_preservesDirectionInBothUnitModes() {
+        prefs.setUnitMode(AppPreferences.UnitMode.METRIC)
+        assertEquals("-36 km/h", MeasurementUnits.speed(context, -10f))
+        prefs.setUnitMode(AppPreferences.UnitMode.IMPERIAL)
+        assertEquals("-22 mph", MeasurementUnits.speed(context, -10f))
+    }
+
+    @Test
+    fun invalidSpeed_isUnavailable() {
+        for (speed in listOf(null, Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+            assertEquals(context.getString(R.string.not_available), MeasurementUnits.speed(context, speed))
+        }
+    }
+
+    @Test
     fun imperialPreference_overridesAutoForSpeed() {
         prefs.setUnitMode(AppPreferences.UnitMode.IMPERIAL)
         assertTrue(MeasurementUnits.usesImperial(context))

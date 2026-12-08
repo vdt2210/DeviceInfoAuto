@@ -3,6 +3,7 @@ package com.deviceinfo.auto
 import android.content.Context
 import android.content.res.Configuration
 import androidx.appcompat.app.AppCompatDelegate
+import androidx.core.content.edit
 import androidx.core.os.LocaleListCompat
 import java.util.Locale
 
@@ -29,27 +30,7 @@ class AppPreferences(context: Context) {
         else -> ThemeMode.SYSTEM
     }
 
-    fun setThemeMode(mode: ThemeMode) {
-        prefs.edit().putString(
-            KEY_THEME,
-            when (mode) {
-                ThemeMode.LIGHT -> "light"
-                ThemeMode.DARK -> "dark"
-                ThemeMode.SYSTEM -> "system"
-            }
-        ).apply()
-        applyNightMode()
-    }
-
     fun getLanguageTag(): String = (prefs.getString(KEY_LANGUAGE, "") ?: "").trim()
-
-    fun setLanguageTag(tag: String) {
-        prefs.edit().apply {
-            if (tag.isEmpty()) remove(KEY_LANGUAGE)
-            else putString(KEY_LANGUAGE, tag)
-        }.apply()
-        applyLocales()
-    }
 
     fun getUnitMode(): UnitMode = when (readUnitModePref()) {
         "metric" -> UnitMode.METRIC
@@ -58,17 +39,31 @@ class AppPreferences(context: Context) {
     }
 
     fun setUnitMode(mode: UnitMode) {
-        prefs.edit()
-            .putString(
+        persistSettings(getLanguageTag(), getThemeMode(), mode)
+    }
+
+    fun persistSettings(languageTag: String, themeMode: ThemeMode, unitMode: UnitMode) {
+        prefs.edit {
+            if (languageTag.isEmpty()) remove(KEY_LANGUAGE)
+            else putString(KEY_LANGUAGE, languageTag)
+            putString(
+                KEY_THEME,
+                when (themeMode) {
+                    ThemeMode.LIGHT -> "light"
+                    ThemeMode.DARK -> "dark"
+                    ThemeMode.SYSTEM -> "system"
+                },
+            )
+            putString(
                 KEY_UNITS,
-                when (mode) {
+                when (unitMode) {
                     UnitMode.METRIC -> "metric"
                     UnitMode.IMPERIAL -> "imperial"
                     UnitMode.AUTO -> "auto"
                 },
             )
-            .remove(KEY_UNITS_LEGACY)
-            .apply()
+            remove(KEY_UNITS_LEGACY)
+        }
     }
 
     private fun readUnitModePref(): String =
@@ -83,12 +78,7 @@ class AppPreferences(context: Context) {
 
     /** Clears saved language and theme; [applyToDelegate] runs immediately. */
     fun resetToDefaults() {
-        prefs.edit()
-            .remove(KEY_LANGUAGE)
-            .remove(KEY_UNITS)
-            .remove(KEY_UNITS_LEGACY)
-            .putString(KEY_THEME, "system")
-            .apply()
+        persistSettings("", ThemeMode.SYSTEM, UnitMode.AUTO)
         applyToDelegate()
     }
 

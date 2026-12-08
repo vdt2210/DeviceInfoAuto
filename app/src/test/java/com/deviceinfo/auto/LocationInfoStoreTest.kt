@@ -49,6 +49,22 @@ class LocationInfoStoreTest {
         assertFalse(snapshot.gpsFix.hasFix)
     }
 
+    @Test
+    fun clearMotion_removesBothPlatformProviderFixes() {
+        LocationInfoStore.updateFromLocation(
+            fix(LocationManager.GPS_PROVIDER, time = 10_000L, accuracy = 5f),
+        )
+        LocationInfoStore.updateFromLocation(
+            fix(LocationManager.NETWORK_PROVIDER, time = 11_000L, accuracy = 50f),
+        )
+
+        LocationInfoStore.clearMotion()
+
+        val snapshot = LocationInfoStore.motionSnapshot()
+        assertFalse(snapshot.gpsFix.hasFix)
+        assertFalse(snapshot.networkFix.hasFix)
+    }
+
     private fun fix(provider: String, time: Long, accuracy: Float): Location =
         Location(provider).apply {
             this.time = time

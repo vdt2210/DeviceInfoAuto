@@ -107,7 +107,13 @@
     <string name="location_heading_accuracy_unreliable">Cần hiệu chỉnh</string>
     <string name="location_heading_source_rotation_vector">Rotation vector</string>
     <string name="location_heading_source_fallback">Gia tốc kế + từ kế</string>
-    <string name="location_gnss_satellites_format">%1$d đang dùng / %2$d nhìn thấy</string>
+    <plurals name="location_gnss_satellites_used">
+        <item quantity="other">%1$d đang dùng</item>
+    </plurals>
+    <plurals name="location_gnss_satellites_visible">
+        <item quantity="other">%1$d nhìn thấy</item>
+    </plurals>
+    <string name="location_gnss_satellites_separator">%1$s / %2$s</string>
     <string name="location_speed_accuracy_format">±%1$s</string>
     <string name="location_bearing_accuracy_format">±%.0f°</string>
     <string name="row_location_accuracy">Độ chính xác</string>
@@ -318,7 +324,9 @@
     <string name="hw_usb_host">USB host</string>
     <string name="hw_usb_accessory">Chế độ phụ kiện USB</string>
     <string name="hw_usb_type_c">USB‑C</string>
-    <string name="hw_usb_devices_attached">%1$d thiết bị đang kết nối</string>
+    <plurals name="hw_usb_devices_attached">
+        <item quantity="other">%1$d thiết bị đang kết nối</item>
+    </plurals>
     <string name="hw_audio_output">Loa</string>
     <string name="hw_audio_microphone">Micro</string>
     <string name="hw_audio_pro">Âm thanh pro</string>
@@ -361,4 +369,8 @@
     <string name="value_no">Không</string>
     <string name="value_on">Bật</string>
     <string name="value_off">Tắt</string>
+    <string name="car_next">Tiếp</string>
+    <string name="car_refreshing">Đang cập nhật điện thoại; xe và GPS tự cập nhật.</string>
+    <string name="car_refresh_complete">Đã cập nhật dữ liệu điện thoại.</string>
+    <string name="car_refresh_failed">Cập nhật thất bại. Vui lòng thử lại.</string>
 </resources>

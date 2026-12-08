@@ -6,7 +6,7 @@ import androidx.car.app.Session
 
 class DeviceInfoSession : Session() {
     override fun onCreateScreen(intent: Intent): Screen {
-        VehicleInfoCarCollector.attach(carContext)
+        VehicleInfoCarCollector.attach(carContext, this)
         return DeviceInfoScreen(carContext)
     }
 }

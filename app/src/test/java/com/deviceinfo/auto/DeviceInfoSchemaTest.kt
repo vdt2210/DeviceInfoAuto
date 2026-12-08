@@ -24,7 +24,7 @@ class DeviceInfoSchemaTest {
     }
 
     @Test
-    fun carSchema_isSubsetOfPhoneBatteryAndRamSections() {
+    fun carSchema_isSubsetOfPhoneSections() {
         val carKeys = DeviceInfoSchema.allRowKeys(DeviceInfoSchema.carSchema()).toSet()
         val phoneKeys = DeviceInfoSchema.allRowKeys(
             DeviceInfoSchema.phoneSchema(emptyDeviceInfo()),
@@ -33,18 +33,22 @@ class DeviceInfoSchemaTest {
     }
 
     @Test
-    fun carSchema_remainsMinimalAndUnchanged() {
+    fun carSchema_prioritizesSixDeviceOverviewRows() {
         assertEquals(
             listOf(
-                DeviceInfoUiShared.Section.BATTERY to listOf(
+                DeviceInfoUiShared.Section.DEVICE to listOf(
                     DeviceInfoUiShared.Row.LEVEL,
-                    DeviceInfoUiShared.Row.PLUGGED,
-                    DeviceInfoUiShared.Row.HEALTH,
                     DeviceInfoUiShared.Row.TEMPERATURE,
-                    DeviceInfoUiShared.Row.CURRENT,
-                    DeviceInfoUiShared.Row.POWER,
+                    DeviceInfoUiShared.Row.PLUGGED,
+                    DeviceInfoUiShared.Row.RAM,
+                    DeviceInfoUiShared.Row.CONNECTION,
+                    DeviceInfoUiShared.Row.INTERNET_VALIDATED,
                 ),
-                DeviceInfoUiShared.Section.RAM to listOf(DeviceInfoUiShared.Row.RAM),
+                DeviceInfoUiShared.Section.BATTERY to listOf(
+                    DeviceInfoUiShared.Row.HEALTH,
+                    DeviceInfoUiShared.Row.POWER,
+                    DeviceInfoUiShared.Row.CURRENT,
+                ),
             ),
             DeviceInfoSchema.carSchema(),
         )
