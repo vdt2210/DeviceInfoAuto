@@ -5,7 +5,7 @@
     android:orientation="horizontal"
     android:paddingHorizontal="16dp"
     android:paddingVertical="12dp"
-    android:gravity="center_vertical"
+    android:gravity="top"
     android:layout_marginHorizontal="8dp"
     android:layout_marginVertical="1dp"
     android:background="@android:color/transparent"
@@ -29,7 +29,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:textSize="14sp"
-        android:textColor="?android:attr/textColorSecondary" />
+        android:textColor="?attr/colorOnSurfaceVariant" />
 
     <TextView
         android:id="@+id/value"
@@ -37,7 +37,9 @@
         android:layout_height="wrap_content"
         android:layout_marginTop="2dp"
         android:textSize="16sp"
-        android:textColor="?android:attr/textColorPrimary" />
+        android:textColor="?attr/colorOnSurface"
+        android:lineSpacingExtra="2dp"
+        android:breakStrategy="balanced" />
 
     </LinearLayout>
 </LinearLayout>
